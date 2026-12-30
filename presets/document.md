@@ -4,7 +4,7 @@
 
 本工具采用纯数据驱动的双轨预设系统，所有预设均为 `.txt` 文件：
 
-* **`presets/builtin/`**：官方内置预设（随 Core 更新可安全覆盖，请勿直接修改）。
+* **`presets/builtin/`**：官方内置预设（随官方 Runtime 底座配套发布与更新，请勿直接修改）。
 * **`presets/user/`**：用户自建与社区分享预设（覆盖升级 Core 时**绝不覆盖**，同名时优先于 `builtin/`）。在软件主页点击“打开用户预设目录”即可直接拖入 `.txt` 文件，点击刷新按钮免重启生效。
 * **`presets/components/<预设名称>/`**：预设专属隔离滤镜目录（放置特定版本 DLL 或模型文件，避免污染全局 Runtime）。
 
@@ -211,10 +211,11 @@ components/vspipe.exe --y4m "{vpy_path}" - | components/ffmpeg.exe -y -i - -i "{
 
 ## 3. 字幕渲染引擎选择与配置
 
-为了提供最好的字幕兼容性，软件的 VvapourSynth 运行环境内置了三种字幕渲染组件（位于 `components/vapoursynth/plugins/` 目录中）：
-1. **Subtext (subtext.dll)**: 默认的字幕读取与渲染引擎，对 SRT 字幕和标准 ASS 支持良好，解析速度快。
-2. **AssRender (assrender.dll)**: 高性能的 Libass 渲染器，对复杂的特效 ASS 字幕具有极高的解析兼容性与绘制效率。
-3. **VSFilterMod (VSFilterMod.dll)**: 经典的 VSFilter 增强版，支持 Windows 原生 GDI 渲染，对极少数古老且依赖特定特效标记的 ASS 字幕具有不可替代的还原度。
+为了提供最好的字幕兼容性与现代 VapourSynth（Core R83 / API 4）支持，官方运行底座 `2026.12.31` 内置了两种字幕渲染组件：
+1. **Subtext（`subtext.dll`，默认推荐）**：VapourSynth 官方维护的原生 API 4 渲染器，底层基于 `libass` 与 FFmpeg，完整支持 SRT、ASS、SSA、WebVTT 等格式，稳定且解析快。
+2. **VSFilterMod（`VSFilterMod.dll`，兼容备选）**：经典的 VSFilter 增强版，通过内置 `avscompat` 调用，支持 Windows 原生 GDI 渲染，适合极少数依赖老旧 VSFilter 专有特效标记的 ASS 字幕。
+
+> **说明**：自 `v1.1.1` / 运行底座 `2026.12.31`（VapourSynth Core R83）起，已移除 `assrender` 集成（上游 `AmusementClub/assrender` 仅支持 API 3，暂无 API 4 计划）。如需继续使用 `assrender`，请下载上一版运行底座 `2026.12.30`（VapourSynth Core R79）。
 
 ### 3.1 在预设中加入引擎切换选择卡
 在 YAML 区块的 `parameters` 中声明一个下拉选择控件（如 `sub_engine`）：
@@ -222,8 +223,8 @@ components/vspipe.exe --y4m "{vpy_path}" - | components/ffmpeg.exe -y -i - -i "{
   - id: sub_engine
     name: 字幕渲染引擎
     type: select
-    default: "Subtext (默认)"
-    options: ["Subtext (默认)", "AssRender (高性能)", "VSFilterMod (兼容性)"]
+    default: "Subtext (Default)"
+    options: ["Subtext (Default)", "VSFilterMod (Compatibility)"]
     group: "常规设置"
     order: 0
     tooltip: "选择用于载入并绘制字幕的引擎后端"
@@ -236,32 +237,37 @@ components/vspipe.exe --y4m "{vpy_path}" - | components/ffmpeg.exe -y -i - -i "{
 sub_path = "{input_s}"
 if sub_path and not sub_path.endswith("empty.srt"):
     engine_choice = {sub_engine}.lower() if {sub_engine} else "subtext"
-    
-    # 辅助装载函数：当 DLL 尚未加载时，从组件目录或 plugins 中自动寻路并加载
+
     def render_with_dll(dll_filename, call_func):
         import os
-        dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", dll_filename)
+        dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", "vsrepo", dll_filename)
         if not os.path.exists(dll_path):
-            dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", "vsrepo", dll_filename)
+            dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", dll_filename)
         if not os.path.exists(dll_path):
             raise FileNotFoundError(f"缺少必要的字幕渲染插件: {dll_filename}")
         core.std.LoadPlugin(path=dll_path)
         return call_func()
 
-    if "assrender" in engine_choice:
-        try:
-            clip = core.assrender.TextSub(clip, file=sub_path)
-        except AttributeError:
-            clip = render_with_dll("assrender.dll", lambda: core.assrender.TextSub(clip, file=sub_path))
-    elif "vsfiltermod" in engine_choice:
+    def render_with_avs(dll_filename, call_func):
+        import os
+        dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", "avs", dll_filename)
+        if not os.path.exists(dll_path) or not hasattr(core, "avs"):
+            raise FileNotFoundError(f"缺少必要的 AviSynth+ 字幕插件: {dll_filename}")
+        core.avs.LoadPlugin(path=dll_path)
+        return call_func()
+
+    if "vsfiltermod" in engine_choice:
         try:
             clip = core.vsfm.TextSubMod(clip, file=sub_path)
         except AttributeError:
-            clip = render_with_dll("VSFilterMod.dll", lambda: core.vsfm.TextSubMod(clip, file=sub_path))
+            try:
+                clip = render_with_dll("VSFilterMod.dll", lambda: core.vsfm.TextSubMod(clip, file=sub_path))
+            except Exception:
+                clip = render_with_avs("VSFilterMod.dll", lambda: core.avs.TextSubMod(clip, sub_path))
     else: # 默认使用 Subtext
         try:
             clip = core.sub.TextFile(clip, file=sub_path)
         except AttributeError:
             clip = render_with_dll("subtext.dll", lambda: core.sub.TextFile(clip, file=sub_path))
 ```
-通过这种分流设计，您的预设可以在保留高性能的同时，让用户能够自主为复杂特效字幕更换渲染后端，解决花屏或特效字形缺失等问题。
+通过这种分流设计，您的预设可以在保持现代 API 4 默认体验的同时，让用户能够自主为老旧特效字幕切换至 `VSFilterMod` 渲染后端。

@@ -103,17 +103,7 @@ if sub_path and not sub_path.endswith("empty.srt"):
             raise FileNotFoundError(f"Subtitle rendering failed: AviSynth+ plugin missing (dll_path={dll_path}).")
         core.avs.LoadPlugin(path=dll_path)
         return call_func()
-    if "assrender" in sub_engine:
-        try:
-            clip = core.assrender.TextSub(clip, file=sub_path)
-        except AttributeError:
-            try:
-                clip = load_dll_and_call("assrender.dll", lambda: core.assrender.TextSub(clip, file=sub_path))
-            except Exception:
-                clip = load_avs_and_call("assrender.dll", lambda: core.avs.assrender(clip, sub_path))
-        except Exception as e:
-            raise RuntimeError(f"Subtitle rendering failed for '{sub_path}': {e}")
-    elif "vsfiltermod" in sub_engine:
+    if "vsfiltermod" in sub_engine:
         try:
             clip = core.vsfm.TextSubMod(clip, file=sub_path)
         except AttributeError:

@@ -7,7 +7,7 @@
 from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QGridLayout,
                                QFileDialog, QSizePolicy, QMainWindow,
                                QWidget, QFrame)
-from PySide6.QtGui import QIcon, QDragEnterEvent, QDropEvent, QDesktopServices
+from PySide6.QtGui import QColor, QIcon, QDragEnterEvent, QDropEvent, QDesktopServices
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QSettings, QUrl
 from collections import deque
 import os
@@ -329,7 +329,7 @@ class MainUI(QMainWindow):
             ComboBox, PushButton, PrimaryPushButton, ToolButton, HyperlinkButton, TextEdit, ProgressBar,
             LineEdit, BodyLabel, StrongBodyLabel, CaptionLabel, TitleLabel, SubtitleLabel,
             MessageBox, SimpleCardWidget, CardWidget, NavigationInterface,
-            NavigationItemPosition, ScrollArea
+            NavigationItemPosition, ScrollArea, IconWidget
         )
         # 保存组件引用
         self._ComboBox = ComboBox
@@ -349,6 +349,7 @@ class MainUI(QMainWindow):
         self._SimpleCardWidget = SimpleCardWidget
         self._CardWidget = CardWidget
         self._ScrollArea = ScrollArea
+        self._IconWidget = IconWidget
 
         # Initialize translation settings
         self.settings = QSettings("Jeoitim", "SubEmbed")
@@ -461,7 +462,7 @@ class MainUI(QMainWindow):
         QTimer.singleShot(250, lambda: self._refresh_runtime_status(prompt_if_missing=True))
 
     def _apply_default_window_size(self):
-        target_w, target_h = 1060, 820
+        target_w, target_h = 980, 740
         screen = self.screen()
         if screen is not None:
             avail = screen.availableGeometry()
@@ -615,6 +616,7 @@ class MainUI(QMainWindow):
             self.btn_refresh_presets.setToolTip(self.tr('Refresh presets'))
             self.btn_setup_runtime.setText(self.tr('Setup / Upgrade Runtime'))
             self.btn_refresh_runtime.setToolTip(self.tr('Refresh runtime status'))
+            self.btn_home_preset_params.setText(self.tr('Preset Parameters'))
             self._update_runtime_banner()
             self.btn_start.setText(self.tr('Add to Task Queue'))
             self.load_presets()
@@ -739,6 +741,20 @@ class MainUI(QMainWindow):
                 border: 1px solid rgba(255, 165, 0, 0.35);
                 border-radius: 8px;
             }
+            QFrame#appLogoBadge {
+                background-color: rgba(255, 255, 255, 0.92);
+                border: 1px solid rgba(255, 255, 255, 0.14);
+                border-radius: 10px;
+            }
+            QLabel#versionBadge {
+                background-color: rgba(0, 120, 212, 0.18);
+                color: #60cdff;
+                border: 1px solid rgba(96, 205, 255, 0.28);
+                border-radius: 10px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }
         ''')
         self._apply_log_theme(dark=True)
         self._set_windows_title_bar_theme(dark=True)
@@ -784,6 +800,20 @@ class MainUI(QMainWindow):
                 border: 1px solid rgba(200, 120, 0, 0.35);
                 border-radius: 8px;
             }
+            QFrame#appLogoBadge {
+                background-color: #ffffff;
+                border: 1px solid rgba(0, 0, 0, 0.08);
+                border-radius: 10px;
+            }
+            QLabel#versionBadge {
+                background-color: rgba(0, 120, 212, 0.10);
+                color: #005fb8;
+                border: 1px solid rgba(0, 120, 212, 0.22);
+                border-radius: 10px;
+                padding: 2px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }
         ''')
         self._apply_log_theme(dark=False)
         self._set_windows_title_bar_theme(dark=False)
@@ -810,6 +840,24 @@ class MainUI(QMainWindow):
 
     # ================= UI 页面创建 =================
 
+    def _create_app_logo_badge(self, box_size=44, icon_size=30):
+        icon_path = os.fspath(application_dir() / "assets" / "icon.png")
+        if not os.path.exists(icon_path):
+            return None
+        badge = QFrame()
+        badge.setObjectName("appLogoBadge")
+        badge.setFixedSize(box_size, box_size)
+        badge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        badge_layout = QHBoxLayout(badge)
+        badge_layout.setContentsMargins(0, 0, 0, 0)
+        badge_layout.setAlignment(Qt.AlignCenter)
+        logo = self._Label()
+        logo.setAlignment(Qt.AlignCenter)
+        logo.setStyleSheet("background: transparent; border: none;")
+        logo.setPixmap(QIcon(icon_path).pixmap(icon_size, icon_size))
+        badge_layout.addWidget(logo)
+        return badge
+
     def create_home_page(self):
         # Create ScrollArea to contain the home interface, ensuring no overflow on smaller windows
         self.home_scroll = self._ScrollArea()
@@ -824,43 +872,67 @@ class MainUI(QMainWindow):
         self.home_scroll.setWidget(self.home_widget)
 
         self.main_layout = QVBoxLayout(self.home_widget)
-        self.main_layout.setContentsMargins(28, 18, 28, 18)
+        self.main_layout.setContentsMargins(28, 16, 28, 20)
         self.main_layout.setSpacing(14)
 
         # Title section
-        header = QHBoxLayout()
-        header.setSpacing(12)
+        self.home_header_widget = QWidget()
+        self.home_header_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        header = QHBoxLayout(self.home_header_widget)
+        header.setContentsMargins(0, 2, 0, 2)
+        header.setSpacing(14)
 
-        icon_path = os.fspath(application_dir() / "assets" / "icon.png")
-        if os.path.exists(icon_path):
-            logo = self._Label()
-            logo.setPixmap(QIcon(icon_path).pixmap(36, 36))
-            header.addWidget(logo)
+        logo_badge = self._create_app_logo_badge(box_size=44, icon_size=30)
+        if logo_badge is not None:
+            header.addWidget(logo_badge, 0, Qt.AlignVCenter)
 
         title_container = QVBoxLayout()
+        title_container.setContentsMargins(0, 0, 0, 0)
         title_container.setSpacing(2)
+        title_container.setAlignment(Qt.AlignVCenter)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
 
         title_label = self._TitleLabel("SubEmbed")
         title_label.setObjectName('appTitle')
+        title_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        version_badge = self._CaptionLabel(f"v{APP_VERSION}")
+        version_badge.setObjectName('versionBadge')
+        version_badge.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+
+        title_row.addWidget(title_label, 0, Qt.AlignVCenter)
+        title_row.addWidget(version_badge, 0, Qt.AlignVCenter)
+        title_row.addStretch()
+
         self.lbl_subtitle = self._CaptionLabel(self.tr("Lightweight and fast subtitle embedding tool"))
         self.lbl_subtitle.setStyleSheet("color: #a0a0a0;")
-        
-        title_container.addWidget(title_label)
+        self.lbl_subtitle.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        title_container.addLayout(title_row)
         title_container.addWidget(self.lbl_subtitle)
-        
-        header.addLayout(title_container)
-        header.addStretch()
-        self.main_layout.addLayout(header)
+
+        header.addLayout(title_container, 1)
+
+        self.btn_home_preset_params = self._PushButton(
+            FluentIcon.EDIT, self.tr("Preset Parameters"), self
+        )
+        self.btn_home_preset_params.clicked.connect(lambda: self.switch_to_page('preset_param'))
+        header.addWidget(self.btn_home_preset_params, 0, Qt.AlignVCenter)
+
+        self.main_layout.addWidget(self.home_header_widget)
 
         # Runtime warning banner (visible only when Runtime is missing or outdated)
         self.runtime_banner = QFrame()
         self.runtime_banner.setObjectName("runtimeBanner")
+        self.runtime_banner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         banner_layout = QHBoxLayout(self.runtime_banner)
         banner_layout.setContentsMargins(16, 12, 16, 12)
         banner_layout.setSpacing(10)
 
-        banner_icon = self._Label()
-        banner_icon.setPixmap(FluentIcon.INFO.icon().pixmap(18, 18))
+        banner_icon = self._IconWidget(FluentIcon.INFO, self.runtime_banner)
+        banner_icon.setFixedSize(18, 18)
         self.lbl_runtime_banner = self._Label("")
         self.lbl_runtime_banner.setWordWrap(True)
         self.btn_setup_runtime = self._PrimaryPushButton(
@@ -883,6 +955,7 @@ class MainUI(QMainWindow):
 
         # Media sources Card
         input_card = self._CardWidget()
+        input_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         input_layout = QVBoxLayout(input_card)
         input_layout.setContentsMargins(18, 14, 18, 14)
         input_layout.setSpacing(10)
@@ -926,6 +999,7 @@ class MainUI(QMainWindow):
 
         # Output and Encoding Settings Card
         output_card = self._CardWidget()
+        output_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         output_layout = QVBoxLayout(output_card)
         output_layout.setContentsMargins(18, 14, 18, 14)
         output_layout.setSpacing(10)
@@ -1007,8 +1081,8 @@ class MainUI(QMainWindow):
         desc_card_layout.setContentsMargins(12, 10, 12, 10)
         desc_card_layout.setSpacing(8)
         
-        info_icon = self._Label()
-        info_icon.setPixmap(FluentIcon.INFO.icon().pixmap(16, 16))
+        info_icon = self._IconWidget(FluentIcon.INFO, self.preset_desc_card)
+        info_icon.setFixedSize(16, 16)
         
         self.preset_desc = self._CaptionLabel(self.tr("Preset description: select a preset"))
         self.preset_desc.setWordWrap(True)
@@ -1027,6 +1101,7 @@ class MainUI(QMainWindow):
         self.btn_start.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.btn_start.setIcon(FluentIcon.ADD)
         self.main_layout.addWidget(self.btn_start)
+        self.main_layout.addStretch(1)
  
         self.btn_browse_video.clicked.connect(self.browse_video)
         self.btn_browse_sub.clicked.connect(self.browse_subtitle)
@@ -1300,14 +1375,14 @@ class MainUI(QMainWindow):
 
         about_header = QHBoxLayout()
         about_header.setSpacing(14)
-        logo = self._Label()
-        icon_path = os.fspath(application_dir() / "assets" / "icon.png")
-        if os.path.exists(icon_path):
-            logo.setPixmap(QIcon(icon_path).pixmap(48, 48))
-        about_header.addWidget(logo)
+        about_logo = self._create_app_logo_badge(box_size=48, icon_size=34)
+        if about_logo is not None:
+            about_header.addWidget(about_logo, 0, Qt.AlignVCenter)
 
         title_v_layout = QVBoxLayout()
+        title_v_layout.setContentsMargins(0, 0, 0, 0)
         title_v_layout.setSpacing(2)
+        title_v_layout.setAlignment(Qt.AlignVCenter)
         title_line = QHBoxLayout()
         title_line.setSpacing(10)
         app_name = self._SubtitleLabel("SubEmbed")
@@ -1631,12 +1706,12 @@ class MainUI(QMainWindow):
                         detail=detail
                     )
                 )
-                self.preset_desc.setStyleSheet("color: #d97706; font-weight: 600;")
+                self.preset_desc.setTextColor(QColor("#d97706"), QColor("#fbbf24"))
             else:
                 self.preset_desc.setText(
                     self.tr("Preset description: {description}").format(description=translated_desc)
                 )
-                self.preset_desc.setStyleSheet("")
+                self.preset_desc.setTextColor(QColor("#606060"), QColor("#d0d0d0"))
             
             # 格式选择框状态与自定义格式显示
             format_match = re.search(r'\{format:([^}]+)\}', cmd_template) if cmd_template else None
@@ -1721,10 +1796,9 @@ class MainUI(QMainWindow):
                         "name": self.tr("Subtitle Engine"),
                         "type": "select",
                         "default": "subtext",
-                        "options": ["subtext", "assrender", "vsfiltermod"],
+                        "options": ["subtext", "vsfiltermod"],
                         "option_labels": [
                             self.tr("Subtext (Default)"),
-                            self.tr("AssRender (High Performance)"),
                             self.tr("VSFilterMod (Compatibility)"),
                         ],
                         "group": self.tr("General"),

@@ -1,26 +1,21 @@
-English | [简体中文](README_ZH.md)
-
-<p align="center">
+<div align="center">
   <img src="assets/icon.png" alt="SubEmbed app icon" width="96">
-</p>
-
-<h1 align="center">SubEmbed</h1>
+  <h1 align="center">SubEmbed</h1>
+  <p><strong>Lightweight, fast, and pure portable subtitle embedding tool for Windows</strong></p>
+  <p>English | <a href="README_ZH.md">简体中文</a></p>
+</div>
 
 **SubEmbed** is a **pure portable** video subtitle embedding and transcoding tool built on **PySide6** and **FFmpeg** with a Fluent-style interface. Drag in a video, pick subtitles and a preset, and encode with zero installer or registry footprint.
 
 **Currently supports 64-bit Windows only.**
 
-**[Download latest release (v1.1.0)](https://github.com/Jeoitim/sub-embed/releases/latest)** · **[Runtime & Presets Downloads (RUNTIME.md)](RUNTIME.md)** · [All releases](https://github.com/Jeoitim/sub-embed/releases)
+**[Download latest release (v1.1.1)](https://github.com/Jeoitim/sub-embed/releases/latest)** · **[Runtime & Presets Downloads (RUNTIME.md)](RUNTIME.md)** · [All releases](https://github.com/Jeoitim/sub-embed/releases)
 
 ## Screenshots
 
-### Media, subtitles, and output settings
-
-![SubEmbed main window: video and subtitle inputs, output folder, container format, and encoding preset](assets/screenshots/home.png)
-
-### Preset parameters
-
-![SubEmbed preset settings: subtitle renderer, horizontal and vertical flips, scaling, and upsampling](assets/screenshots/preset-settings.png)
+| Home | Preset Parameters |
+| :---: | :---: |
+| ![SubEmbed Home: video and subtitle inputs, output folder, container format, and encoding preset](assets/screenshots/home.png) | ![SubEmbed Preset Parameters: subtitle renderer, geometry, resize, and enhancement controls](assets/screenshots/preset-settings.png) |
 
 ## Directory Layout (3-Layer Decoupled Architecture)
 
@@ -48,10 +43,12 @@ SubEmbed/
 
 ### First-Time Use
 
-1. Download the lightweight `SubEmbed_v1.1.0_Portable-Core.zip` from [GitHub Releases](https://github.com/Jeoitim/sub-embed/releases/latest) and extract the `SubEmbed/` folder.
+1. Download the lightweight `SubEmbed_v1.1.1_Portable-Core.zip` from [GitHub Releases](https://github.com/Jeoitim/sub-embed/releases/latest) and extract the `SubEmbed/` folder.
 2. Launch `SubEmbed.exe`. If `components/ffmpeg.exe` or `vspipe.exe` is missing, you have two choices:
    - **One-Click Official Bundle Download**: Downloads the recommended `.zip` bundle (`components/` + matching `presets/builtin/`), verifies integrity, and deploys it using Python's built-in `zipfile` (no `7z.exe` needed).
    - **Manual Download or Bring Your Own Runtime (BYOR)**: Download the official bundle from [RUNTIME.md](RUNTIME.md) and extract it into `SubEmbed/`, or **drop your own `ffmpeg.exe` and `vapoursynth/` folder into `components/`** — no `runtime.json` required.
+
+> **Note (`2026.12.31` / VapourSynth R83)**: The latest official runtime runs on **VapourSynth Core R83 (API 4)** and drops `assrender` integration (`Subtext` is the default native `libass` renderer; `VSFilterMod` stays supported via `avscompat`). If you specifically need `assrender`, download the previous Runtime **`2026.12.30` (VapourSynth Core R79)** listed in [RUNTIME.md](RUNTIME.md).
 
 ### Upgrading Core
 
@@ -98,8 +95,8 @@ Preset authors are encouraged to write presets in **English by default** (no `lo
 
 ### Packaging (`build.ps1` & GitHub Actions)
 NSIS installer logic has been removed completely:
-* **Core build (default)**: `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Version 1.1.0`
-  Produces `outputs/SubEmbed_v1.1.0_Portable-Core.zip` containing only `SubEmbed/SubEmbed.exe`, `SubEmbed/assets/`, and `SubEmbed/i18n/` (compiles all `i18n/sub_embed_*.ts`; excludes `components/` and `presets/`).
-* **Runtime + Built-in Presets bundle (optional)**: `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -BuildRuntime -RuntimeVersion 2026.12.30`
-  Packages local `components/` + matching `presets/builtin/` with `runtime.json` into `outputs/SubEmbed_Runtime_2026.12.30.zip`. Upload to the matching release and update [RUNTIME.md](RUNTIME.md).
+* **Core build (default)**: `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Version 1.1.1`
+  Produces `outputs/SubEmbed_v1.1.1_Portable-Core.zip` containing only `SubEmbed/SubEmbed.exe`, `SubEmbed/assets/`, and `SubEmbed/i18n/` (compiles all `i18n/sub_embed_*.ts`; excludes `components/` and `presets/`).
+* **Runtime + Built-in Presets bundle (optional)**: `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -BuildRuntime -RuntimeVersion 2026.12.31`
+  Packages local `components/` + matching `presets/builtin/` with `runtime.json` into `outputs/SubEmbed_Runtime_2026.12.31.zip`. Upload to the matching release and update [RUNTIME.md](RUNTIME.md).
 * **CI/CD**: Pushing a `v*` tag automatically builds, verifies, and publishes `Portable-Core.zip` to GitHub Releases.

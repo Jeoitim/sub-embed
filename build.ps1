@@ -1,8 +1,8 @@
 ﻿# SubEmbed - Pure Portable Build Script (Core / Runtime decoupled)
 param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "1.1.1",
     [switch]$BuildRuntime,
-    [string]$RuntimeVersion = "2026.12.30"
+    [string]$RuntimeVersion = "2026.12.31"
 )
 
 $ErrorActionPreference = "Stop"

@@ -469,11 +469,6 @@ Code: {code}</source>
         <translation>Subtext（默认）</translation>
     </message>
     <message>
-        <location filename="../gui.py" line="1727" />
-        <source>AssRender (High Performance)</source>
-        <translation>AssRender（高性能）</translation>
-    </message>
-    <message>
         <location filename="../gui.py" line="1728" />
         <source>VSFilterMod (Compatibility)</source>
         <translation>VSFilterMod（兼容性）</translation>

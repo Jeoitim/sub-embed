@@ -24,8 +24,8 @@ from PySide6.QtCore import QCoreApplication, QThread, Signal
 # ---------------------------------------------------------------------------
 # Version & Distribution Contract Constants
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.1.0"
-RECOMMENDED_RUNTIME_VERSION = "2026.12.30"
+APP_VERSION = "1.1.1"
+RECOMMENDED_RUNTIME_VERSION = "2026.12.31"
 # Backwards-compatibility alias
 REQUIRED_RUNTIME_VERSION = RECOMMENDED_RUNTIME_VERSION
 GITHUB_REPO = "Jeoitim/sub-embed"

@@ -4,7 +4,7 @@
 
 This software uses a data-driven, dual-track preset system where every preset is a `.txt` file:
 
-* **`presets/builtin/`**: Official built-in presets (safely overwritten on Core updates; do not edit directly).
+* **`presets/builtin/`**: Official built-in presets (shipped and updated with the official Runtime bundle; do not edit directly).
 * **`presets/user/`**: User and community presets (**never overwritten** when updating Core; overrides `builtin/` on name conflicts). Click **Open User Presets** on the Home page to drop in `.txt` files and refresh without restarting.
 * **`presets/components/<PresetName>/`**: Isolated per-preset filter directory for custom DLLs or model weights.
 
@@ -181,7 +181,7 @@ sys.path.append(r"{preset_components_dir}")
 sys.path.append(r"{components_dir}/vapoursynth/plugins")
 import vsutil
 
-# 2. Load video and subtitles (inside VvapourSynth)
+# 2. Load video and subtitles (inside VapourSynth)
 clip = core.ffms2.Source(source="{input_v}")
 sub_path = "{input_s}"
 if sub_path and not sub_path.endswith("empty.srt"):
@@ -208,10 +208,11 @@ components/vspipe.exe --y4m "{vpy_path}" - | components/ffmpeg.exe -y -i - -i "{
 
 ## 3. Subtitle Rendering Engine Selection and Routing
 
-To ensure the best subtitle rendering compatibility, the VvapourSynth portable runtime includes three built-in rendering plugins (located inside `components/vapoursynth/plugins/`):
-1. **Subtext (subtext.dll)**: The default subtitle loader and renderer. Good for SRT files and standard ASS styles, with high parsing speeds.
-2. **AssRender (assrender.dll)**: An optimized Libass renderer, providing excellent compatibility and performance for complex ASS styles/typesetting.
-3. **VSFilterMod (VSFilterMod.dll)**: An enhanced classic VSFilter module utilizing Windows GDI rendering. It is crucial for older ASS subtitle files containing specific legacy styling tags.
+To provide stable subtitle rendering on modern VapourSynth (**Core R83 / API 4**), the official `2026.12.31` runtime bundle ships two subtitle rendering backends:
+1. **Subtext (`subtext.dll`, default)**: Officially maintained by the VapourSynth team with native API 4 support, powered by `libass` and FFmpeg. Supports SRT, ASS, SSA, WebVTT, and more with high stability and speed.
+2. **VSFilterMod (`VSFilterMod.dll`, compatibility fallback)**: Enhanced classic VSFilter plugin loaded via built-in `avscompat`. Useful for older ASS subtitle files relying on legacy Windows GDI / VSFilter-specific tags.
+
+> **Note**: Starting with `v1.1.1` / Runtime `2026.12.31` (VapourSynth Core R83), `assrender` integration has been removed because upstream `AmusementClub/assrender` only supports API 3 with no API 4 plans. If you need `assrender`, download the previous Runtime bundle `2026.12.30` (VapourSynth Core R79).
 
 ### 3.1 Adding Engine Dropdown parameter in YAML
 Declare a dropdown parameter under the `parameters` block:
@@ -220,7 +221,7 @@ Declare a dropdown parameter under the `parameters` block:
     name: Subtitle Engine
     type: select
     default: "Subtext (Default)"
-    options: ["Subtext (Default)", "AssRender (High Performance)", "VSFilterMod (Compatibility)"]
+    options: ["Subtext (Default)", "VSFilterMod (Compatibility)"]
     group: "General"
     order: 0
     tooltip: "Select rendering engine backend for subtitles"
@@ -233,32 +234,37 @@ Within the `$vpy-start` and `$vpy-end` blocks, use this dispatch logic to parse 
 sub_path = "{input_s}"
 if sub_path and not sub_path.endswith("empty.srt"):
     engine_choice = {sub_engine}.lower() if {sub_engine} else "subtext"
-    
-    # Helper loader: dynamically search and load the plugin DLL if not pre-loaded
+
     def render_with_dll(dll_filename, call_func):
         import os
-        dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", dll_filename)
+        dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", "vsrepo", dll_filename)
         if not os.path.exists(dll_path):
-            dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", "vsrepo", dll_filename)
+            dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", dll_filename)
         if not os.path.exists(dll_path):
             raise FileNotFoundError(f"Missing subtitle plugin: {dll_filename}")
         core.std.LoadPlugin(path=dll_path)
         return call_func()
 
-    if "assrender" in engine_choice:
-        try:
-            clip = core.assrender.TextSub(clip, file=sub_path)
-        except AttributeError:
-            clip = render_with_dll("assrender.dll", lambda: core.assrender.TextSub(clip, file=sub_path))
-    elif "vsfiltermod" in engine_choice:
+    def render_with_avs(dll_filename, call_func):
+        import os
+        dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", "avs", dll_filename)
+        if not os.path.exists(dll_path) or not hasattr(core, "avs"):
+            raise FileNotFoundError(f"Missing AviSynth+ subtitle plugin: {dll_filename}")
+        core.avs.LoadPlugin(path=dll_path)
+        return call_func()
+
+    if "vsfiltermod" in engine_choice:
         try:
             clip = core.vsfm.TextSubMod(clip, file=sub_path)
         except AttributeError:
-            clip = render_with_dll("VSFilterMod.dll", lambda: core.vsfm.TextSubMod(clip, file=sub_path))
+            try:
+                clip = render_with_dll("VSFilterMod.dll", lambda: core.vsfm.TextSubMod(clip, file=sub_path))
+            except Exception:
+                clip = render_with_avs("VSFilterMod.dll", lambda: core.avs.TextSubMod(clip, sub_path))
     else: # Default: Subtext
         try:
             clip = core.sub.TextFile(clip, file=sub_path)
         except AttributeError:
             clip = render_with_dll("subtext.dll", lambda: core.sub.TextFile(clip, file=sub_path))
 ```
-Using this approach, your custom preset template remains clean and powerful while giving end users the choice to swap subtitle renderers when encountering formatting discrepancies.
+Using this approach, your custom preset template stays on native API 4 by default while allowing end users to switch to `VSFilterMod` for legacy ASS effects.

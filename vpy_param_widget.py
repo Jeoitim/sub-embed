@@ -140,8 +140,11 @@ class VpyPresetParamWidget(QWidget):
         """清空所有动态生成的控件"""
         for i in reversed(range(self.main_layout.count())):
             item = self.main_layout.itemAt(i)
-            if item.widget():
-                item.widget().deleteLater()
+            widget = item.widget()
+            if widget:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
         self.widgets.clear()
         self.param_metadata.clear()
  

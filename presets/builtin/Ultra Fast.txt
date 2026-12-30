@@ -7,7 +7,7 @@ parameters:
     name: Subtitle Engine
     type: select
     default: "Subtext (Default)"
-    options: ["Subtext (Default)", "AssRender (High Performance)", "VSFilterMod (Compatibility)"]
+    options: ["Subtext (Default)", "VSFilterMod (Compatibility)"]
     group: "General"
     order: 0
     tooltip: "Select the rendering engine backend for hardcoding subtitles"
@@ -116,7 +116,6 @@ locales:
         tooltip: "选择用于载入并绘制字幕的引擎后端"
         options:
           "Subtext (Default)": "Subtext (默认)"
-          "AssRender (High Performance)": "AssRender (高性能)"
           "VSFilterMod (Compatibility)": "VSFilterMod (兼容性)"
       flip_horizontal:
         name: "水平翻转 (Flip H)"
@@ -274,17 +273,7 @@ if sub_path and not sub_path.endswith("empty.srt"):
             raise FileNotFoundError(f"Subtitle rendering failed: AviSynth+ plugin missing (dll_path={dll_path}).")
         core.avs.LoadPlugin(path=dll_path)
         return call_func()
-    if "assrender" in sub_engine:
-        try:
-            clip = core.assrender.TextSub(clip, file=sub_path)
-        except AttributeError:
-            try:
-                clip = load_dll_and_call("assrender.dll", lambda: core.assrender.TextSub(clip, file=sub_path))
-            except Exception:
-                clip = load_avs_and_call("assrender.dll", lambda: core.avs.assrender(clip, sub_path))
-        except Exception as e:
-            raise RuntimeError(f"Subtitle rendering failed for '{sub_path}': {e}")
-    elif "vsfiltermod" in sub_engine:
+    if "vsfiltermod" in sub_engine:
         try:
             clip = core.vsfm.TextSubMod(clip, file=sub_path)
         except AttributeError:
