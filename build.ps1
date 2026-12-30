@@ -1,34 +1,174 @@
-﻿# 0. 自动生成 icon.ico 文件 (用于 Nuitka 和 NSIS 图标)
+﻿# SubEmbed - Pure Portable Build Script (Core / Runtime decoupled)
 param(
-    [string]$Version = "1.0.1",
-    [switch]$SkipInstaller
+    [string]$Version = "1.1.0",
+    [switch]$BuildRuntime,
+    [string]$RuntimeVersion = "2026.12.30"
 )
 
-$TranslationSource = "i18n/fast_embed_sub_zh_CN.ts"
-$TranslationCompiler = ".venv/Scripts/pyside6-lrelease.exe"
-if (Test-Path $TranslationSource) {
+$ErrorActionPreference = "Stop"
+
+# 1. Output directory & Python resolver
+$OutputDir = "outputs"
+if (-not (Test-Path $OutputDir)) {
+    New-Item -ItemType Directory -Path $OutputDir | Out-Null
+}
+
+$PythonExe = "python"
+if (Test-Path ".venv\Scripts\python.exe") {
+    $PythonExe = ".venv\Scripts\python.exe"
+}
+
+function Invoke-PythonZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$ArchivePath,
+        [string]$RootPrefix = ""
+    )
+
+    if (Test-Path $ArchivePath) {
+        Remove-Item -Path $ArchivePath -Force
+    }
+
+    $zipScript = @'
+import os
+import sys
+import zipfile
+
+source_dir = os.path.abspath(sys.argv[1])
+archive_path = os.path.abspath(sys.argv[2])
+root_prefix = sys.argv[3].strip("/\\")
+
+with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for dirpath, dirnames, filenames in os.walk(source_dir):
+        dirnames.sort()
+        filenames.sort()
+        for filename in filenames:
+            full_path = os.path.join(dirpath, filename)
+            rel_path = os.path.relpath(full_path, source_dir).replace("\\", "/")
+            arc_name = f"{root_prefix}/{rel_path}" if root_prefix else rel_path
+            zf.write(full_path, arc_name)
+'@
+
+    & $PythonExe -c $zipScript $SourceDir $ArchivePath $RootPrefix
+    if ($LASTEXITCODE -ne 0) {
+        throw "创建 zip 压缩包失败: $ArchivePath (退出码: $LASTEXITCODE)"
+    }
+}
+
+# ==============================================================================
+# Runtime + built-in presets packaging mode: outputs/SubEmbed_Runtime_<RuntimeVersion>.zip
+# ==============================================================================
+if ($BuildRuntime) {
+    Write-Host "正在打包独立运行底座 Runtime ($RuntimeVersion)..." -ForegroundColor Cyan
+
+    $ComponentsDir = "components"
+    $FfmpegSrc = Join-Path $ComponentsDir "ffmpeg.exe"
+    $VapourSynthSrc = Join-Path $ComponentsDir "vapoursynth"
+    $VspipeSrc = Join-Path $VapourSynthSrc "vspipe.exe"
+    $VspipePkgSrc = Join-Path $VapourSynthSrc "Lib\site-packages\vapoursynth\vspipe.exe"
+
+    if (-not (Test-Path $FfmpegSrc)) {
+        throw "未找到 $FfmpegSrc，无法打包 Runtime。"
+    }
+    if (-not (Test-Path $VspipeSrc) -and -not (Test-Path $VspipePkgSrc)) {
+        throw "未找到 $VspipeSrc 或 $VspipePkgSrc，无法打包 Runtime。"
+    }
+
+    $RuntimeStaging = Join-Path $OutputDir "_runtime_staging"
+    if (Test-Path $RuntimeStaging) {
+        Remove-Item -Path $RuntimeStaging -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $RuntimeStaging | Out-Null
+
+    try {
+        $StagedComponents = Join-Path $RuntimeStaging "components"
+        New-Item -ItemType Directory -Path $StagedComponents | Out-Null
+        Copy-Item -Path $FfmpegSrc -Destination (Join-Path $StagedComponents "ffmpeg.exe") -Force
+        Copy-Item -Path $VapourSynthSrc -Destination (Join-Path $StagedComponents "vapoursynth") -Recurse -Force
+        Write-Host " [OK] 已复制 ffmpeg.exe 与 vapoursynth/ -> components/" -ForegroundColor Green
+
+        # Strip dev bloat from staged VapourSynth directory
+        $StagedVS = Join-Path $StagedComponents "vapoursynth"
+        Get-ChildItem -Path $StagedComponents -Recurse -Filter "*.pdb" | Remove-Item -Force
+        foreach ($RelDir in @("include", "pkgconfig", "wheel", "vs-temp-dl")) {
+            $Target = Join-Path $StagedVS $RelDir
+            if (Test-Path $Target) {
+                Remove-Item -Path $Target -Recurse -Force
+            }
+        }
+        $GetPip = Join-Path $StagedVS "get-pip.py"
+        if (Test-Path $GetPip) {
+            Remove-Item -Path $GetPip -Force
+        }
+        Get-ChildItem -Path $StagedComponents -Recurse -Directory -Filter "*.dist-info" | Remove-Item -Recurse -Force
+        Get-ChildItem -Path $StagedComponents -Recurse -Directory -Filter "*.egg-info" | Remove-Item -Recurse -Force
+        Get-ChildItem -Path $StagedComponents -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+        Write-Host " [OK] 已清理 .pdb / include / pkgconfig / wheel / vs-temp-dl / get-pip.py / .dist-info / .egg-info / __pycache__" -ForegroundColor Green
+
+        # Bundle matching official built-in presets with Runtime (never touches presets/user/)
+        $BuiltinPresetsSrc = "presets/builtin"
+        if (-not (Test-Path $BuiltinPresetsSrc)) {
+            throw "未找到内置预设目录: $BuiltinPresetsSrc"
+        }
+        $StagedBuiltinPresets = Join-Path $RuntimeStaging "presets/builtin"
+        New-Item -ItemType Directory -Path (Join-Path $RuntimeStaging "presets") -Force | Out-Null
+        Copy-Item -Path $BuiltinPresetsSrc -Destination $StagedBuiltinPresets -Recurse -Force
+        Write-Host " [OK] 已同步配套官方内置预设: $BuiltinPresetsSrc -> presets/builtin/" -ForegroundColor Green
+
+        # Write UTF-8 (no BOM) runtime.json into both staging and local components/
+        $ManifestJson = @{ runtime_version = $RuntimeVersion } | ConvertTo-Json -Compress
+        $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $StagedComponents).Path "runtime.json"), $ManifestJson, $Utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $ComponentsDir).Path "runtime.json"), $ManifestJson, $Utf8NoBom)
+        Write-Host " [OK] 已写入 runtime.json: $ManifestJson" -ForegroundColor Green
+
+        $RuntimeArchive = Join-Path $OutputDir "SubEmbed_Runtime_${RuntimeVersion}.zip"
+        Write-Host "正在压缩 Runtime 包 -> $RuntimeArchive ..." -ForegroundColor Yellow
+        Invoke-PythonZip -SourceDir $RuntimeStaging -ArchivePath $RuntimeArchive -RootPrefix ""
+
+        $FileInfo = Get-Item $RuntimeArchive
+        $Hash = (Get-FileHash $RuntimeArchive -Algorithm SHA256).Hash
+        $SizeMB = [Math]::Round($FileInfo.Length / 1MB, 2)
+        Write-Host " [OK] Runtime 打包完成: $($FileInfo.FullName) ($SizeMB MB)" -ForegroundColor Green
+        Write-Host "      SHA256: $Hash" -ForegroundColor Cyan
+    } finally {
+        if (Test-Path $RuntimeStaging) {
+            Remove-Item -Path $RuntimeStaging -Recurse -Force
+        }
+    }
+    exit 0
+}
+
+# ==============================================================================
+# Core-only build mode: outputs/SubEmbed_v<Version>_Portable-Core.zip
+# ==============================================================================
+Write-Host "正在构建 SubEmbed Core v$Version (纯绿色便携版)..." -ForegroundColor Cyan
+
+# 2. Compile all Qt translation resources (i18n/sub_embed_*.ts)
+$TranslationFiles = Get-ChildItem -Path "i18n" -Filter "sub_embed_*.ts" -ErrorAction SilentlyContinue
+if ($TranslationFiles) {
+    $TranslationCompiler = ".venv/Scripts/pyside6-lrelease.exe"
     if (-not (Test-Path $TranslationCompiler)) {
         $TranslationCompiler = "pyside6-lrelease"
     }
     if (Get-Command $TranslationCompiler -ErrorAction SilentlyContinue) {
-        & $TranslationCompiler $TranslationSource
-        if ($LASTEXITCODE -ne 0) {
-            throw "Qt 翻译资源编译失败。"
+        foreach ($TsFile in $TranslationFiles) {
+            & $TranslationCompiler $TsFile.FullName
+            if ($LASTEXITCODE -ne 0) {
+                throw "Qt 翻译资源编译失败: $($TsFile.Name)"
+            }
+            Write-Host " [OK] 已编译翻译资源: $($TsFile.Name)" -ForegroundColor Green
         }
-        Write-Host " [OK] Qt 翻译资源编译完成" -ForegroundColor Green
     } else {
-        Write-Host " [!] 未找到 pyside6-lrelease，将使用仓库中已有的 .qm 文件" -ForegroundColor Yellow
+        Write-Host " [!] 未找到 pyside6-lrelease，将使用仓库中已有的 .qm/.ts 文件" -ForegroundColor Yellow
     }
 }
 
+# 3. Generate Windows multi-size icon
 $IcoFile = "assets/icon.ico"
 $PngFile = "assets/icon.png"
 if (Test-Path $PngFile) {
     Write-Host "正在生成 Windows 多尺寸图标 (assets/icon.ico)..." -ForegroundColor Yellow
-    $PythonExe = "python"
-    if (Test-Path ".venv\Scripts\python.exe") {
-        $PythonExe = ".venv\Scripts\python.exe"
-    }
     & $PythonExe -c "from PIL import Image; img = Image.open('$PngFile'); img.save('$IcoFile', format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])" 2>&1 | Out-Null
     if (Test-Path $IcoFile) {
         Write-Host " [OK] 图标生成成功" -ForegroundColor Green
@@ -37,37 +177,18 @@ if (Test-Path $PngFile) {
     }
 }
 
-# 1. 定义输出目录
-$OutputDir = "outputs"
-
-# 2. 自动管理 .gitignore
-$GitignoreFile = ".gitignore"
-$IgnoreEntry = "$OutputDir/"
-
-if (Test-Path $GitignoreFile) {
-    $Content = Get-Content $GitignoreFile
-    if ($Content -notcontains $IgnoreEntry) {
-        Add-Content $GitignoreFile "`n$IgnoreEntry"
-        Write-Host "已将 $IgnoreEntry 添加到 .gitignore" -ForegroundColor Green
-    }
-} else {
-    Set-Content $GitignoreFile -Value "$IgnoreEntry"
-    Write-Host "已创建 .gitignore 并添加 $IgnoreEntry" -ForegroundColor Green
-}
-
-# 3. 检测 UPX 并组装 Nuitka 打包参数
+# 4. Assemble Nuitka standalone arguments
 $NuitkaArgs = @(
     "--standalone",
     "--msvc=latest",
     "--show-memory",
     "--show-progress",
-    # MSVC/SCons 的共享缓存锁在高并发下容易超时；单并发更稳定，CI 也更可复现。
     "--jobs=1",
     "--assume-yes-for-downloads",
     "--plugin-enable=pyside6",
     "--windows-console-mode=disable",
     "--output-dir=$OutputDir",
-    "--output-filename=FastEmbedSub",
+    "--output-filename=SubEmbed",
     "--lto=yes"
 )
 
@@ -80,12 +201,11 @@ if (Test-Path $IcoFile) {
 $UseUpx = $false
 if (Get-Command "upx" -ErrorAction SilentlyContinue) {
     $UseUpx = $true
-    Write-Host '检测到 UPX，将在打包完成后自动压缩 exe 和 dll 文件以缩减体积。' -ForegroundColor Green
+    Write-Host "检测到 UPX，将在打包完成后自动压缩 Core exe 和 dll 文件以缩减体积。" -ForegroundColor Green
 } else {
-    Write-Host '未检测到 UPX。提示：如果想要将软件体积进一步缩减 ~50%，请前往 https://upx.github.io 下载 UPX 并将其所在目录加入到系统环境变量 PATH 中。' -ForegroundColor Yellow
+    Write-Host "未检测到 UPX。如需进一步缩减体积，可将 upx 加入系统 PATH。" -ForegroundColor Yellow
 }
 
-# 排除不需要的第三方库和 Qt 子模块，减少打包体积
 $Excludes = @(
     "scipy", "numpy", "pyqt5", "matplotlib", "pandas",
     "PySide6.Qt3DAnimation", "PySide6.Qt3DCore", "PySide6.Qt3DExtras", "PySide6.Qt3DInput",
@@ -124,15 +244,21 @@ if (-not $NuitkaExe) {
 if (-not $NuitkaExe) {
     throw "未找到 Nuitka。请先在当前 Python 环境安装 nuitka。"
 }
+
 & $NuitkaExe @NuitkaArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Nuitka 编译失败，退出码: $LASTEXITCODE"
 }
 
-
-# 4. 强制搬运资源文件夹 (保底方案)
-$DistPath = "$OutputDir/FastEmbedSub.dist"
-if (-not (Test-Path $DistPath)) {
+# 5. Locate dist directory & verify executable
+$DistPath = $null
+foreach ($Candidate in @("$OutputDir/SubEmbed.dist", "$OutputDir/main.dist")) {
+    if (Test-Path $Candidate) {
+        $DistPath = $Candidate
+        break
+    }
+}
+if (-not $DistPath) {
     $DistPath = Get-ChildItem -Path "$OutputDir/*.dist" -Directory |
         Sort-Object LastWriteTime -Descending |
         Select-Object -ExpandProperty FullName -First 1
@@ -140,75 +266,39 @@ if (-not (Test-Path $DistPath)) {
 if (-not $DistPath -or -not (Test-Path $DistPath)) {
     throw "Nuitka 编译完成后未找到 .dist 输出目录。"
 }
-if (-not (Test-Path (Join-Path $DistPath "FastEmbedSub.exe"))) {
-    throw "Nuitka 编译未生成 FastEmbedSub.exe，停止后续资源同步和 NSIS 打包。"
+if (-not (Test-Path (Join-Path $DistPath "SubEmbed.exe"))) {
+    throw "Nuitka 编译未生成 SubEmbed.exe，停止后续资源同步。"
 }
 
 Write-Host "打包完成！生成的程序位于: $DistPath" -ForegroundColor Cyan
+Write-Host "`n正在同步 Core 资源（仅 assets/ 与 i18n/，不包含 components/ 与 presets/）..." -ForegroundColor Yellow
 
-Write-Host "`n正在执行资源物理搬运..." -ForegroundColor Yellow
+# Ensure no stale Runtime/Preset directories remain in Core dist
+foreach ($Excluded in @("components", "presets")) {
+    $OldPath = Join-Path $DistPath $Excluded
+    if (Test-Path $OldPath) {
+        Remove-Item -Path $OldPath -Recurse -Force
+    }
+}
 
-$FoldersToCopy = @("components", "presets", "assets", "i18n")
-
-foreach ($Folder in $FoldersToCopy) {
+foreach ($Folder in @("assets", "i18n")) {
     if (Test-Path $Folder) {
         $Dest = Join-Path $DistPath $Folder
-        # 先清理已存在的旧目录，防止 Copy-Item 嵌套复制
         if (Test-Path $Dest) {
             Remove-Item -Path $Dest -Recurse -Force
         }
-        Copy-Item -Path $Folder -Destination $DistPath -Recurse -Force
+        Copy-Item -Path $Folder -Destination $Dest -Recurse -Force
         Write-Host " [OK] 已同步目录: $Folder -> $Dest" -ForegroundColor Green
     } else {
         Write-Host " [!] 警告: 未找到源目录 $Folder" -ForegroundColor Red
     }
 }
 
-# 5. 优化打包运行库 (删除冗余开发文件，缩减安装包体积)
-Write-Host "`n正在优化打包运行库 (删除冗余开发文件)..." -ForegroundColor Yellow
-$ComponentsDist = Join-Path $DistPath "components"
-if (Test-Path $ComponentsDist) {
-    # 删除所有 .pdb 调试符号文件
-    Get-ChildItem -Path $ComponentsDist -Recurse -Filter "*.pdb" | Remove-Item -Force
-    Write-Host " [OK] 已清理所有 .pdb 调试符号文件" -ForegroundColor Green
-
-    # 删除 VapourSynth 中的 C/C++ 开发头文件 include 目录和 pkgconfig 编译配置目录
-    $VSInclude = Join-Path $ComponentsDist "vapoursynth/include"
-    if (Test-Path $VSInclude) {
-        Remove-Item -Path $VSInclude -Recurse -Force
-        Write-Host " [OK] 已清理开发头文件 (include)" -ForegroundColor Green
-    }
-    $VSPkgConfig = Join-Path $ComponentsDist "vapoursynth/pkgconfig"
-    if (Test-Path $VSPkgConfig) {
-        Remove-Item -Path $VSPkgConfig -Recurse -Force
-        Write-Host " [OK] 已清理编译配置 (pkgconfig)" -ForegroundColor Green
-    }
-
-    # 删除 get-pip.py 脚本 (只在搭建环境时需要)
-    $VSGetPip = Join-Path $ComponentsDist "vapoursynth/get-pip.py"
-    if (Test-Path $VSGetPip) {
-        Remove-Item -Path $VSGetPip -Force
-        Write-Host " [OK] 已清理 get-pip.py 脚本" -ForegroundColor Green
-    }
-
-    # 删除所有的 *.dist-info 和 *.egg-info 文件夹 (运行时不需要的 pip 元数据)
-    Get-ChildItem -Path $ComponentsDist -Recurse -Directory -Filter "*.dist-info" | Remove-Item -Recurse -Force
-    Get-ChildItem -Path $ComponentsDist -Recurse -Directory -Filter "*.egg-info" | Remove-Item -Recurse -Force
-    Write-Host " [OK] 已清理所有冗余的 .dist-info 和 .egg-info 元数据目录" -ForegroundColor Green
-
-    # 清理所有的 __pycache__ 缓存目录，进一步压缩包体积
-    Get-ChildItem -Path $ComponentsDist -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
-    Write-Host " [OK] 已清理所有的 __pycache__ 缓存目录" -ForegroundColor Green
-}
-
-# 6. UPX 后压缩（Nuitka 4.x 不再内置 UPX 支持，改为构建后手动压缩）
+# 6. Optional UPX compression on Core binaries
 if ($UseUpx) {
-    Write-Host "`n正在使用 UPX 压缩二进制文件..." -ForegroundColor Yellow
+    Write-Host "`n正在使用 UPX 压缩 Core 二进制文件..." -ForegroundColor Yellow
     $upxCount = 0
-    Get-ChildItem -Path $DistPath -Recurse -Include "*.exe", "*.dll" | Where-Object {
-        # 跳过 components 目录下的所有二进制文件，防止损坏 VapourSynth 插件与 ffmpeg
-        $_.FullName -notlike "*\components\*" -and $_.Name -ne "ffmpeg.exe"
-    } | ForEach-Object {
+    Get-ChildItem -Path $DistPath -Recurse -Include "*.exe", "*.dll" | ForEach-Object {
         & upx --best "$($_.FullName)" 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) {
             $upxCount++
@@ -217,30 +307,13 @@ if ($UseUpx) {
     Write-Host " [OK] UPX 压缩完成，共处理 $upxCount 个文件" -ForegroundColor Green
 }
 
-# 7. 检测并执行 NSIS 安装包制作
-if ($SkipInstaller) {
-    Write-Host "`n已跳过 NSIS 安装包制作，仅生成便携程序目录。" -ForegroundColor Green
-} else {
-    $MakeNsisPath = ""
-    if (Get-Command "makensis" -ErrorAction SilentlyContinue) {
-        $MakeNsisPath = "makensis"
-    } elseif (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
-        $MakeNsisPath = "C:\Program Files (x86)\NSIS\makensis.exe"
-    } elseif (Test-Path "C:\Program Files\NSIS\makensis.exe") {
-        $MakeNsisPath = "C:\Program Files\NSIS\makensis.exe"
-    }
+# 7. Create portable Core .zip archive with unified top-level SubEmbed/ folder
+$CoreArchive = Join-Path $OutputDir "SubEmbed_v${Version}_Portable-Core.zip"
+Write-Host "`n正在打包便携版 Core 压缩包 -> $CoreArchive ..." -ForegroundColor Yellow
+Invoke-PythonZip -SourceDir $DistPath -ArchivePath $CoreArchive -RootPrefix "SubEmbed"
 
-    if ($MakeNsisPath -ne "") {
-        Write-Host "`n检测到 NSIS，正在制作安装包..." -ForegroundColor Yellow
-        & $MakeNsisPath "/DAPP_VERSION=$Version" "/DAPP_DIST_DIR=$DistPath" installer.nsi
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host " [OK] 安装包已成功制作并保存至 outputs 目录！" -ForegroundColor Green
-        } else {
-            throw "NSIS 制作安装包失败，退出码: $LASTEXITCODE"
-        }
-    } else {
-        throw "未检测到 NSIS (makensis.exe)。请先安装 NSIS，或使用 -SkipInstaller 仅构建便携程序。"
-    }
-}
-
-Write-Host "`n打包与资源同步完成！生成的程序位于: $DistPath" -ForegroundColor Cyan
+$FileInfo = Get-Item $CoreArchive
+$Hash = (Get-FileHash $CoreArchive -Algorithm SHA256).Hash
+$SizeMB = [Math]::Round($FileInfo.Length / 1MB, 2)
+Write-Host " [OK] Core 打包完成: $($FileInfo.FullName) ($SizeMB MB)" -ForegroundColor Green
+Write-Host "      SHA256: $Hash" -ForegroundColor Cyan

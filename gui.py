@@ -7,17 +7,295 @@
 from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QGridLayout,
                                QFileDialog, QSizePolicy, QMainWindow,
                                QWidget, QFrame)
-from PySide6.QtGui import QIcon, QDragEnterEvent, QDropEvent
-from PySide6.QtCore import QEvent, Qt, QTimer, QSettings
+from PySide6.QtGui import QIcon, QDragEnterEvent, QDropEvent, QDesktopServices
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QSettings, QUrl
 from collections import deque
 import os
 import re
 import ctypes
 
-from qfluentwidgets import LineEdit as FluentLineEdit, FluentIcon
+from qfluentwidgets import (
+    Action,
+    CheckableMenu,
+    FluentIcon,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit as FluentLineEdit,
+    MenuIndicatorType,
+    MessageBoxBase,
+)
 from engine import TaskStatus
-from localization import application_dir, translate_engine_error, translate_log_event
+from localization import (
+    application_dir,
+    resolve_preset_locale,
+    translate_engine_error,
+    translate_log_event,
+)
+from runtime_manager import (
+    APP_VERSION,
+    RECOMMENDED_RUNTIME_VERSION,
+    RUNTIME_DOWNLOAD_URL,
+    RUNTIME_GUIDE_URL,
+    CoreUpdateChecker,
+    RuntimeDownloadWorker,
+    check_runtime,
+)
 from vpy_param_widget import VpyPresetParamWidget
+
+
+class RuntimeSetupDialog(MessageBoxBase):
+    """Fluent dialog for missing/outdated Runtime: one-click deploy or manual guide."""
+
+    def __init__(self, bundle_dir: str, status, parent=None):
+        super().__init__(parent)
+        self.bundle_dir = bundle_dir
+        self.status = status
+        self.deployed = False
+        self._worker: RuntimeDownloadWorker | None = None
+
+        from qfluentwidgets import (
+            SubtitleLabel, BodyLabel, CaptionLabel, PrimaryPushButton,
+            PushButton, ProgressBar, CardWidget
+        )
+
+        dialog_title = (
+            self.tr("Manage Runtime Components")
+            if status.ok
+            else self.tr("Runtime Components Setup")
+        )
+        self.titleLabel = SubtitleLabel(dialog_title, self)
+        self.viewLayout.addWidget(self.titleLabel)
+
+        self.descLabel = BodyLabel(self._format_status_message(status), self)
+        self.descLabel.setWordWrap(True)
+        self.viewLayout.addWidget(self.descLabel)
+
+        # Option 1: One-click download & deploy
+        auto_card = CardWidget(self)
+        auto_layout = QVBoxLayout(auto_card)
+        auto_layout.setContentsMargins(16, 14, 16, 14)
+        auto_layout.setSpacing(10)
+
+        auto_title = BodyLabel(self.tr("Option 1: One-Click Official Bundle Download"), auto_card)
+        auto_title.setStyleSheet("font-weight: 600;")
+        auto_layout.addWidget(auto_title)
+
+        auto_hint = CaptionLabel(
+            self.tr("Downloads the recommended official Runtime bundle ({version}, .zip), verifies it, and deploys components/ and matching presets/builtin/ into the app directory.").format(
+                version=RECOMMENDED_RUNTIME_VERSION
+            ),
+            auto_card,
+        )
+        auto_hint.setWordWrap(True)
+        auto_layout.addWidget(auto_hint)
+
+        self.progress_bar = ProgressBar(auto_card)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+        auto_layout.addWidget(self.progress_bar)
+
+        self.progress_label = CaptionLabel("", auto_card)
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setVisible(False)
+        auto_layout.addWidget(self.progress_label)
+
+        self.btn_auto_download = PrimaryPushButton(
+            FluentIcon.DOWNLOAD, self.tr("Download & Deploy Runtime"), auto_card
+        )
+        self.btn_auto_download.clicked.connect(self._on_auto_download_clicked)
+        auto_layout.addWidget(self.btn_auto_download)
+        self.viewLayout.addWidget(auto_card)
+
+        # Option 2: Manual download guide
+        manual_card = CardWidget(self)
+        manual_layout = QVBoxLayout(manual_card)
+        manual_layout.setContentsMargins(16, 14, 16, 14)
+        manual_layout.setSpacing(10)
+
+        manual_title = BodyLabel(self.tr("Option 2: Manual Download or Custom Runtime (BYOR)"), manual_card)
+        manual_title.setStyleSheet("font-weight: 600;")
+        manual_layout.addWidget(manual_title)
+
+        manual_hint = CaptionLabel(
+            self.tr(
+                "Download the official Runtime .zip from RUNTIME.md and extract it into your SubEmbed/ root folder (deploys components/ and presets/builtin/), or place your own ffmpeg.exe and vapoursynth/ into the folder below, then click Refresh Detection:\n{path}"
+            ).format(path=status.components_dir),
+            manual_card,
+        )
+        manual_hint.setWordWrap(True)
+        manual_layout.addWidget(manual_hint)
+
+        manual_btns = QHBoxLayout()
+        manual_btns.setSpacing(8)
+        self.btn_open_guide = PushButton(
+            FluentIcon.LINK, self.tr("Open Download Guide"), manual_card
+        )
+        self.btn_open_guide.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(RUNTIME_GUIDE_URL))
+        )
+        self.btn_open_dir = PushButton(
+            FluentIcon.FOLDER, self.tr("Open components Folder"), manual_card
+        )
+        self.btn_open_dir.clicked.connect(self._open_components_dir)
+        self.btn_refresh = PushButton(
+            FluentIcon.SYNC, self.tr("Refresh Detection"), manual_card
+        )
+        self.btn_refresh.clicked.connect(self._on_refresh_clicked)
+
+        manual_btns.addWidget(self.btn_open_guide)
+        manual_btns.addWidget(self.btn_open_dir)
+        manual_btns.addWidget(self.btn_refresh)
+        manual_layout.addLayout(manual_btns)
+        self.viewLayout.addWidget(manual_card)
+
+        self.yesButton.hide()
+        self.cancelButton.setText(self.tr("Later"))
+        self.cancelButton.clicked.connect(self._on_cancel_clicked)
+        self.widget.setMinimumWidth(520)
+
+    def _format_status_message(self, status) -> str:
+        if status.reason == "missing_files":
+            return self.tr(
+                "Missing required binaries ({files}). Download the official Runtime bundle ({recommended}) or place your own binaries into components/."
+            ).format(files=", ".join(status.missing_files), recommended=status.recommended_version)
+        if status.reason == "ok_custom":
+            return self.tr(
+                "Custom runtime detected and ready. You may keep using it, or optionally replace it with the official recommended bundle ({recommended})."
+            ).format(recommended=status.recommended_version)
+        if status.reason == "ok_outdated_bundle":
+            return self.tr(
+                "Official bundle ({installed}) is ready. A newer recommended bundle ({recommended}) is available if you wish to upgrade."
+            ).format(installed=status.installed_version or "-", recommended=status.recommended_version)
+        return self.tr("Official Runtime bundle ({version}) is ready.").format(
+            version=status.installed_version or status.recommended_version
+        )
+
+    def _open_components_dir(self):
+        os.makedirs(self.status.components_dir, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self.status.components_dir))
+
+    def _on_refresh_clicked(self):
+        status = check_runtime(self.bundle_dir)
+        self.status = status
+        if status.ok:
+            self.deployed = True
+            self.accept()
+        else:
+            self.descLabel.setText(self._format_status_message(status))
+
+    def _on_auto_download_clicked(self):
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self.btn_auto_download.setEnabled(False)
+            self.progress_label.setText(self.tr("Cancelling..."))
+            return
+
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self.progress_label.setVisible(True)
+        self.progress_label.setText(self.tr("Connecting to GitHub..."))
+        self.btn_auto_download.setText(self.tr("Cancel Download"))
+        self.btn_auto_download.setIcon(FluentIcon.CLOSE)
+        self.btn_refresh.setEnabled(False)
+
+        self._worker = RuntimeDownloadWorker(self.bundle_dir, RUNTIME_DOWNLOAD_URL, self)
+        self._worker.stage_changed.connect(self.progress_label.setText)
+        self._worker.progress_changed.connect(self._on_progress_changed)
+        self._worker.finished_ok.connect(self._on_download_finished)
+        self._worker.failed.connect(self._on_download_failed)
+        self._worker.cancelled.connect(self._on_download_cancelled)
+        self._worker.start()
+
+    def _on_progress_changed(self, percent: int, done_bytes: int, total_bytes: int):
+        if total_bytes > 0:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(percent)
+            done_mb = done_bytes / (1024 * 1024)
+            total_mb = total_bytes / (1024 * 1024)
+            self.progress_label.setText(
+                f"{percent}%  ({done_mb:.1f} MB / {total_mb:.1f} MB)"
+            )
+        elif done_bytes > 0:
+            self.progress_bar.setRange(0, 0)
+            done_mb = done_bytes / (1024 * 1024)
+            self.progress_label.setText(f"{done_mb:.1f} MB")
+
+    def _restore_download_button(self):
+        self.btn_auto_download.setEnabled(True)
+        self.btn_auto_download.setText(self.tr("Download & Deploy Runtime"))
+        self.btn_auto_download.setIcon(FluentIcon.DOWNLOAD)
+        self.btn_refresh.setEnabled(True)
+        self.progress_bar.setRange(0, 100)
+
+    def _on_download_finished(self):
+        self.status = check_runtime(self.bundle_dir)
+        self.deployed = True
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.progress_label.setText(self.tr("Runtime deployed successfully!"))
+        self.accept()
+
+    def _on_download_failed(self, error_msg: str):
+        self._restore_download_button()
+        self.progress_label.setText(self.tr("Deployment failed: {error}").format(error=error_msg))
+
+    def _on_download_cancelled(self):
+        self._restore_download_button()
+        self.progress_label.setText(self.tr("Download cancelled."))
+
+    def _on_cancel_clicked(self):
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self._worker.wait(3000)
+
+
+class CoreUpdateDialog(MessageBoxBase):
+    """Fluent dialog showing available Core release notes and portable overwrite guidance."""
+
+    def __init__(self, update_info, parent=None):
+        super().__init__(parent)
+        self.update_info = update_info
+
+        from qfluentwidgets import SubtitleLabel, BodyLabel, CaptionLabel, TextEdit
+
+        self.titleLabel = SubtitleLabel(
+            self.tr("New Version Available: v{version}").format(version=update_info.version), self
+        )
+        self.viewLayout.addWidget(self.titleLabel)
+
+        current_lbl = CaptionLabel(
+            self.tr("Current version: v{current}  →  Latest version: v{latest}").format(
+                current=APP_VERSION, latest=update_info.version
+            ),
+            self,
+        )
+        self.viewLayout.addWidget(current_lbl)
+
+        notice_lbl = BodyLabel(
+            self.tr(
+                "Portable update: simply download the new Core zip and overwrite the files in the root folder. Your components/ runtime and presets/user/ personal presets will be completely preserved."
+            ),
+            self,
+        )
+        notice_lbl.setWordWrap(True)
+        notice_lbl.setStyleSheet("color: #0078D4;")
+        self.viewLayout.addWidget(notice_lbl)
+
+        notes_edit = TextEdit(self)
+        notes_edit.setReadOnly(True)
+        notes_edit.setFixedHeight(220)
+        notes_edit.setPlainText(
+            update_info.body or self.tr("No release notes provided.")
+        )
+        self.viewLayout.addWidget(notes_edit)
+
+        self.yesButton.setText(self.tr("Open Download Link"))
+        self.cancelButton.setText(self.tr("Close"))
+        self.yesButton.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(self.update_info.download_url))
+        )
+        self.widget.setMinimumWidth(520)
 
 class DragDropLineEdit(FluentLineEdit):
     def __init__(self, parent=None):
@@ -73,12 +351,13 @@ class MainUI(QMainWindow):
         self._ScrollArea = ScrollArea
 
         # Initialize translation settings
-        self.settings = QSettings("Jeoitim", "FastEmbedSub")
+        self.settings = QSettings("Jeoitim", "SubEmbed")
         self.lang = self.i18n.language
         self.i18n.language_changed.connect(self._on_language_changed)
 
-        self.setWindowTitle("Fast Embed Sub")
-        self.resize(950, 650)
+        self.setWindowTitle("SubEmbed")
+        self.setMinimumSize(860, 640)
+        self._apply_default_window_size()
         
         icon_path = os.fspath(application_dir() / "assets" / "icon.png")
         if os.path.exists(icon_path):
@@ -93,6 +372,9 @@ class MainUI(QMainWindow):
         self.log_history = deque(maxlen=2000)  # 与日志文档最大块数保持一致
         self.log_buffer = []  # 日志缓冲区
         self._presets = {}
+        self._runtime_status = self.engine.get_runtime_status()
+        self._update_checker = None
+        self._runtime_prompt_shown = False
         
         # 预设参数面板组件初始化
         self.vpy_param_widget = VpyPresetParamWidget(self)
@@ -114,15 +396,15 @@ class MainUI(QMainWindow):
             'preset_param': None,
             'log': None,
             'queue': None,
-            'about': None
+            'settings': None,
         }
-        
+
         self.navigation_interface.addItem(
             routeKey='home', icon=FluentIcon.HOME, text=self.tr('Home'),
             onClick=lambda: self.switch_to_page('home'), position=NavigationItemPosition.TOP
         )
         self.navigation_interface.addItem(
-            routeKey='preset_param', icon=FluentIcon.SETTING, text=self.tr('Preset Parameters'),
+            routeKey='preset_param', icon=FluentIcon.EDIT, text=self.tr('Preset Parameters'),
             onClick=lambda: self.switch_to_page('preset_param'), position=NavigationItemPosition.TOP
         )
         self.navigation_interface.addItem(
@@ -134,16 +416,8 @@ class MainUI(QMainWindow):
             onClick=lambda: self.switch_to_page('log'), position=NavigationItemPosition.TOP
         )
         self.navigation_interface.addItem(
-            routeKey='theme', icon=FluentIcon.BRIGHTNESS, text=self.tr('Toggle Theme'),
-            onClick=self.toggle_theme, position=NavigationItemPosition.BOTTOM
-        )
-        self.navigation_interface.addItem(
-            routeKey='language', icon=FluentIcon.GLOBE, text=self.tr('Simplified Chinese'),
-            onClick=self.toggle_language, position=NavigationItemPosition.BOTTOM
-        )
-        self.navigation_interface.addItem(
-            routeKey='about', icon=FluentIcon.INFO, text=self.tr('About'),
-            onClick=lambda: self.switch_to_page('about'), position=NavigationItemPosition.BOTTOM
+            routeKey='settings', icon=FluentIcon.SETTING, text=self.tr('Settings'),
+            onClick=lambda: self.switch_to_page('settings'), position=NavigationItemPosition.BOTTOM
         )
         
         # 确保参数调整侧边栏常驻
@@ -182,8 +456,18 @@ class MainUI(QMainWindow):
         self._apply_current_theme()
         self.switch_to_page('home')
         
-        # 延迟 100ms 加载预设，提高首屏渲染响应度
+        # 延迟 100ms 加载预设，提高首屏渲染响应度；250ms 后非阻塞检测运行底座
         QTimer.singleShot(100, self.load_presets)
+        QTimer.singleShot(250, lambda: self._refresh_runtime_status(prompt_if_missing=True))
+
+    def _apply_default_window_size(self):
+        target_w, target_h = 1060, 820
+        screen = self.screen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            target_w = min(target_w, max(860, avail.width() - 60))
+            target_h = min(target_h, max(640, avail.height() - 60))
+        self.resize(target_w, target_h)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -210,12 +494,70 @@ class MainUI(QMainWindow):
     def toggle_theme(self):
         from qfluentwidgets import toggleTheme, isDarkTheme
         toggleTheme()
-        if isDarkTheme():
-            self.settings.setValue("theme", "dark")
+        dark = isDarkTheme()
+        self.settings.setValue("theme", "dark" if dark else "light")
+        if dark:
             self.set_dark_mode_style()
         else:
-            self.settings.setValue("theme", "light")
             self.set_light_mode_style()
+        self._sync_theme_combo()
+
+    def on_theme_combo_changed(self, _index=None):
+        if not hasattr(self, "theme_combo"):
+            return
+        from qfluentwidgets import setTheme, Theme
+        selected = self.theme_combo.currentData()
+        if selected not in ("dark", "light"):
+            return
+        setTheme(Theme.LIGHT if selected == "light" else Theme.DARK)
+        self.settings.setValue("theme", selected)
+        if selected == "dark":
+            self.set_dark_mode_style()
+        else:
+            self.set_light_mode_style()
+
+    def _sync_theme_combo(self):
+        if not hasattr(self, "theme_combo"):
+            return
+        from qfluentwidgets import isDarkTheme
+        target = "dark" if isDarkTheme() else "light"
+        self.theme_combo.blockSignals(True)
+        idx = self.theme_combo.findData(target)
+        if idx != -1:
+            self.theme_combo.setCurrentIndex(idx)
+        self.theme_combo.blockSignals(False)
+
+    def _populate_language_combo(self, refresh: bool = True):
+        if not hasattr(self, "language_combo"):
+            return
+        languages = self.i18n.available_languages(refresh=refresh)
+        self.language_combo.blockSignals(True)
+        self.language_combo.clear()
+        for lang in languages:
+            self.language_combo.addItem(lang.display_name, userData=lang.code)
+        idx = self.language_combo.findData(self.lang)
+        if idx != -1:
+            self.language_combo.setCurrentIndex(idx)
+        self.language_combo.blockSignals(False)
+
+    def on_language_combo_changed(self, _index=None):
+        if not hasattr(self, "language_combo"):
+            return
+        code = self.language_combo.currentData()
+        if code:
+            self.select_language(code)
+
+    def refresh_languages_action(self):
+        self._populate_language_combo(refresh=True)
+        InfoBar.success(
+            title=self.tr("Information"),
+            content=self.tr("Language packs refreshed ({count} found).").format(
+                count=self.language_combo.count()
+            ),
+            parent=self,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=2000,
+        )
 
     def _apply_current_theme(self):
         from qfluentwidgets import isDarkTheme
@@ -224,10 +566,14 @@ class MainUI(QMainWindow):
         else:
             self.set_light_mode_style()
 
-    def toggle_language(self):
-        language = 'en' if self.lang == 'zh' else 'zh'
-        if self.i18n.set_language(language):
-            self.settings.setValue("language", language)
+    def open_languages_dir(self):
+        i18n_dir = self.i18n.i18n_dir()
+        os.makedirs(i18n_dir, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.fspath(i18n_dir)))
+
+    def select_language(self, language_code: str):
+        if self.i18n.set_language(language_code):
+            self.settings.setValue("language", self.i18n.language)
         else:
             self.show_critical(self.tr("Error"), self.tr("Could not load translation resources."))
 
@@ -243,14 +589,12 @@ class MainUI(QMainWindow):
             self._on_language_changed(self.i18n.language)
 
     def retranslate_ui(self):
-        self.setWindowTitle("Fast Embed Sub")
+        self.setWindowTitle("SubEmbed")
         self.navigation_interface.widget('home').setText(self.tr('Home'))
         self.navigation_interface.widget('queue').setText(self.tr('Task Queue'))
         self.navigation_interface.widget('log').setText(self.tr('Log'))
-        self.navigation_interface.widget('theme').setText(self.tr('Toggle Theme'))
-        self.navigation_interface.widget('language').setText(self.tr('Simplified Chinese'))
-        self.navigation_interface.widget('about').setText(self.tr('About'))
-        
+        self.navigation_interface.widget('settings').setText(self.tr('Settings'))
+
         if self.pages.get('home') is not None:
             self.lbl_subtitle.setText(self.tr('Lightweight and fast subtitle embedding tool'))
             self.lbl_input_title.setText(self.tr('Media and Subtitle Sources'))
@@ -267,9 +611,14 @@ class MainUI(QMainWindow):
             self.filename_input.setPlaceholderText(self.tr('Defaults to the input filename...'))
             self.lbl_format_label.setText(self.tr('Container Format'))
             self.lbl_preset_label.setText(self.tr('Encoding Preset'))
+            self.btn_open_user_presets.setText(self.tr('Open User Presets'))
+            self.btn_refresh_presets.setToolTip(self.tr('Refresh presets'))
+            self.btn_setup_runtime.setText(self.tr('Setup / Upgrade Runtime'))
+            self.btn_refresh_runtime.setToolTip(self.tr('Refresh runtime status'))
+            self._update_runtime_banner()
             self.btn_start.setText(self.tr('Add to Task Queue'))
             self.load_presets()
-            
+
         if self.pages.get('log') is not None:
             self.lbl_log_title.setText(self.tr('Log Output'))
             self.btn_export_log.setText(self.tr('Export Log'))
@@ -277,13 +626,13 @@ class MainUI(QMainWindow):
             self.log_output.clear()
             for event in self.log_history:
                 self.log_output.append(self._render_log_event(event))
-            
+
         if self.pages.get('queue') is not None:
             self.lbl_queue_title.setText(self.tr('Task Queue'))
             self.btn_clear_queue.setText(self.tr('Clear Queue'))
             for task_id in list(self.task_widgets.keys()):
                 self.update_task_ui(task_id)
-                
+
         if 'preset_param' in self.pages:
             self.navigation_interface.widget('preset_param').setText(self.tr('Preset Parameters'))
             self.preset_param_title_label.setText(self.tr('Preset Parameters'))
@@ -291,14 +640,47 @@ class MainUI(QMainWindow):
                 self.tr('Fine-tune the selected preset (keep the defaults if you are unsure)')
             )
             self.btn_reset_params.setText(self.tr('Restore Defaults'))
-            # Force parameters reload to translate parameter widgets
             self.update_preset_desc()
-                
-        if self.pages.get('about') is not None:
-            self.lbl_info_title.setText(self.tr('About Software'))
+
+        if self.pages.get('settings') is not None:
+            self.lbl_settings_title.setText(self.tr('Settings'))
+            self.lbl_appearance_title.setText(self.tr('Appearance and Language'))
+            self.lbl_theme_row_title.setText(self.tr('Theme'))
+            self.lbl_theme_row_desc.setText(self.tr('Choose between dark and light interface styles'))
+            self.theme_combo.blockSignals(True)
+            cur_theme = self.theme_combo.currentData()
+            self.theme_combo.setItemText(0, self.tr('Dark'))
+            self.theme_combo.setItemText(1, self.tr('Light'))
+            if cur_theme:
+                idx = self.theme_combo.findData(cur_theme)
+                if idx != -1:
+                    self.theme_combo.setCurrentIndex(idx)
+            self.theme_combo.blockSignals(False)
+
+            self.lbl_lang_row_title.setText(self.tr('Language'))
+            self.lbl_lang_row_desc.setText(self.tr('Switch UI and preset display language (drop .ts/.qm into i18n/)'))
+            self._populate_language_combo(refresh=False)
+            self.btn_open_i18n_dir.setToolTip(self.tr('Open Languages Folder'))
+            self.btn_refresh_langs.setToolTip(self.tr('Refresh languages'))
+
+            self.lbl_runtime_card_title.setText(self.tr('Runtime and Updates'))
+            self.lbl_runtime_row_title.setText(self.tr('Runtime Components'))
+            self.btn_manage_runtime.setText(self.tr('Manage Runtime'))
+            self._update_about_runtime_status()
+            self.lbl_update_row_title.setText(self.tr('Application Updates'))
+            self.lbl_update_row_desc.setText(
+                self.tr('Current version: v{version}').format(version=APP_VERSION)
+            )
+            self.btn_check_update.setText(self.tr('Check for Updates'))
+
+            self.lbl_info_title.setText(self.tr('About SubEmbed'))
+            self.lbl_about_subtitle.setText(
+                self.tr('Lightweight portable subtitle embedding tool')
+            )
             self.lbl_author_label.setText(self.tr('Author:'))
             self.lbl_github_label.setText(self.tr('GitHub:'))
             self.lbl_license_label.setText(self.tr('License:'))
+
             self.lbl_deps_title.setText(self.tr('Dependencies and Acknowledgements'))
             self.lbl_pyside_desc.setText(self.tr('• <b>PySide6</b>: Official Python bindings for Qt 6'))
             self.lbl_pysf_desc.setText(
@@ -352,6 +734,11 @@ class MainUI(QMainWindow):
                 background-color: rgba(255, 255, 255, 0.08);
                 border: 1px solid rgba(255, 255, 255, 0.12);
             }
+            QFrame#runtimeBanner {
+                background-color: rgba(255, 165, 0, 0.12);
+                border: 1px solid rgba(255, 165, 0, 0.35);
+                border-radius: 8px;
+            }
         ''')
         self._apply_log_theme(dark=True)
         self._set_windows_title_bar_theme(dark=True)
@@ -391,6 +778,11 @@ class MainUI(QMainWindow):
             QFrame#taskCard:hover {
                 background-color: rgba(0, 0, 0, 0.04);
                 border: 1px solid rgba(0, 0, 0, 0.08);
+            }
+            QFrame#runtimeBanner {
+                background-color: rgba(255, 165, 0, 0.10);
+                border: 1px solid rgba(200, 120, 0, 0.35);
+                border-radius: 8px;
             }
         ''')
         self._apply_log_theme(dark=False)
@@ -432,23 +824,23 @@ class MainUI(QMainWindow):
         self.home_scroll.setWidget(self.home_widget)
 
         self.main_layout = QVBoxLayout(self.home_widget)
-        self.main_layout.setContentsMargins(32, 24, 32, 24)
-        self.main_layout.setSpacing(24)
+        self.main_layout.setContentsMargins(28, 18, 28, 18)
+        self.main_layout.setSpacing(14)
 
         # Title section
         header = QHBoxLayout()
         header.setSpacing(12)
-        
+
         icon_path = os.fspath(application_dir() / "assets" / "icon.png")
         if os.path.exists(icon_path):
             logo = self._Label()
             logo.setPixmap(QIcon(icon_path).pixmap(36, 36))
             header.addWidget(logo)
-            
+
         title_container = QVBoxLayout()
         title_container.setSpacing(2)
-        
-        title_label = self._TitleLabel("Fast Embed Sub")
+
+        title_label = self._TitleLabel("SubEmbed")
         title_label.setObjectName('appTitle')
         self.lbl_subtitle = self._CaptionLabel(self.tr("Lightweight and fast subtitle embedding tool"))
         self.lbl_subtitle.setStyleSheet("color: #a0a0a0;")
@@ -460,11 +852,40 @@ class MainUI(QMainWindow):
         header.addStretch()
         self.main_layout.addLayout(header)
 
+        # Runtime warning banner (visible only when Runtime is missing or outdated)
+        self.runtime_banner = QFrame()
+        self.runtime_banner.setObjectName("runtimeBanner")
+        banner_layout = QHBoxLayout(self.runtime_banner)
+        banner_layout.setContentsMargins(16, 12, 16, 12)
+        banner_layout.setSpacing(10)
+
+        banner_icon = self._Label()
+        banner_icon.setPixmap(FluentIcon.INFO.icon().pixmap(18, 18))
+        self.lbl_runtime_banner = self._Label("")
+        self.lbl_runtime_banner.setWordWrap(True)
+        self.btn_setup_runtime = self._PrimaryPushButton(
+            self.tr("Setup / Upgrade Runtime"), self.runtime_banner
+        )
+        self.btn_setup_runtime.clicked.connect(self.open_runtime_dialog)
+        self.btn_refresh_runtime = self._ToolButton(self.runtime_banner)
+        self.btn_refresh_runtime.setIcon(FluentIcon.SYNC)
+        self.btn_refresh_runtime.setToolTip(self.tr("Refresh runtime status"))
+        self.btn_refresh_runtime.clicked.connect(
+            lambda: self._refresh_runtime_status(prompt_if_missing=False)
+        )
+
+        banner_layout.addWidget(banner_icon)
+        banner_layout.addWidget(self.lbl_runtime_banner, 1)
+        banner_layout.addWidget(self.btn_setup_runtime)
+        banner_layout.addWidget(self.btn_refresh_runtime)
+        self.runtime_banner.setVisible(False)
+        self.main_layout.addWidget(self.runtime_banner)
+
         # Media sources Card
         input_card = self._CardWidget()
         input_layout = QVBoxLayout(input_card)
-        input_layout.setContentsMargins(20, 20, 20, 20)
-        input_layout.setSpacing(16)
+        input_layout.setContentsMargins(18, 14, 18, 14)
+        input_layout.setSpacing(10)
         
         self.lbl_input_title = self._SubtitleLabel(self.tr("Media and Subtitle Sources"))
         input_layout.addWidget(self.lbl_input_title)
@@ -506,8 +927,8 @@ class MainUI(QMainWindow):
         # Output and Encoding Settings Card
         output_card = self._CardWidget()
         output_layout = QVBoxLayout(output_card)
-        output_layout.setContentsMargins(20, 20, 20, 20)
-        output_layout.setSpacing(16)
+        output_layout.setContentsMargins(18, 14, 18, 14)
+        output_layout.setSpacing(10)
         
         self.lbl_output_title = self._SubtitleLabel(self.tr("Output and Encoding Settings"))
         output_layout.addWidget(self.lbl_output_title)
@@ -558,9 +979,23 @@ class MainUI(QMainWindow):
         self.lbl_preset_label = self._StrongBodyLabel(self.tr("Encoding Preset"))
         
         preset_combo_layout = QHBoxLayout()
+        preset_combo_layout.setSpacing(8)
         self.preset_combo = self._ComboBox()
-        self.preset_combo.setFixedWidth(200)
+        self.preset_combo.setMinimumWidth(220)
         preset_combo_layout.addWidget(self.preset_combo)
+
+        self.btn_open_user_presets = self._PushButton(
+            FluentIcon.FOLDER, self.tr("Open User Presets"), self
+        )
+        self.btn_open_user_presets.clicked.connect(self.open_user_presets_dir)
+        preset_combo_layout.addWidget(self.btn_open_user_presets)
+
+        self.btn_refresh_presets = self._ToolButton(self)
+        self.btn_refresh_presets.setIcon(FluentIcon.SYNC)
+        self.btn_refresh_presets.setToolTip(self.tr("Refresh presets"))
+        self.btn_refresh_presets.clicked.connect(self.refresh_presets_action)
+        preset_combo_layout.addWidget(self.btn_refresh_presets)
+
         preset_combo_layout.addStretch()
         preset_block.addWidget(self.lbl_preset_label)
         preset_block.addLayout(preset_combo_layout)
@@ -723,75 +1158,214 @@ class MainUI(QMainWindow):
         self.stacked_widget.addWidget(self.queue_widget)
         self.pages['queue'] = self.queue_widget
  
-    def create_about_page(self):
-        self.about_widget = self._SimpleCardWidget()
-        layout = QVBoxLayout(self.about_widget)
-        layout.setContentsMargins(32, 24, 32, 24)
-        layout.setSpacing(24)
-        
-        # 1. Header with App Title & Subtitle & Logo
-        header_layout = QHBoxLayout()
-        header_layout.setSpacing(16)
-        
-        logo = self._Label()
-        icon_path = os.path.abspath(os.path.join("assets", "icon.png"))
-        if os.path.exists(icon_path):
-            logo.setPixmap(QIcon(icon_path).pixmap(64, 64))
-        header_layout.addWidget(logo)
-        
-        title_v_layout = QVBoxLayout()
-        title_v_layout.setSpacing(4)
-        
-        app_name = self._TitleLabel("Fast Embed Sub")
-        version_label = self._SubtitleLabel("v1.0.1")
-        version_label.setStyleSheet("color: #0078D4; font-weight: bold;")
-        
-        title_v_layout.addWidget(app_name)
-        title_v_layout.addWidget(version_label)
-        header_layout.addLayout(title_v_layout)
-        header_layout.addStretch()
-        layout.addLayout(header_layout)
-        
-        # 2. Software details Card
+    def create_settings_page(self):
+        self.settings_scroll = self._ScrollArea()
+        self.settings_scroll.setObjectName("settingsScroll")
+        self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.settings_scroll.setStyleSheet("QScrollArea { background-color: transparent; border: none; }")
+
+        self.settings_widget = QWidget()
+        self.settings_widget.setObjectName("settingsWidget")
+        self.settings_widget.setStyleSheet("QWidget#settingsWidget { background: transparent; }")
+        self.settings_scroll.setWidget(self.settings_widget)
+
+        layout = QVBoxLayout(self.settings_widget)
+        layout.setContentsMargins(28, 20, 28, 20)
+        layout.setSpacing(16)
+
+        self.lbl_settings_title = self._TitleLabel(self.tr("Settings"))
+        self.lbl_settings_title.setObjectName("appTitle")
+        layout.addWidget(self.lbl_settings_title)
+
+        # 1. Appearance & Language Card
+        appearance_card = self._CardWidget()
+        appearance_layout = QVBoxLayout(appearance_card)
+        appearance_layout.setContentsMargins(20, 18, 20, 18)
+        appearance_layout.setSpacing(14)
+
+        self.lbl_appearance_title = self._SubtitleLabel(self.tr("Appearance and Language"))
+        appearance_layout.addWidget(self.lbl_appearance_title)
+
+        # Theme row
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(12)
+        theme_text_col = QVBoxLayout()
+        theme_text_col.setSpacing(2)
+        self.lbl_theme_row_title = self._StrongBodyLabel(self.tr("Theme"))
+        self.lbl_theme_row_desc = self._CaptionLabel(
+            self.tr("Choose between dark and light interface styles")
+        )
+        self.lbl_theme_row_desc.setStyleSheet("color: #909090;")
+        theme_text_col.addWidget(self.lbl_theme_row_title)
+        theme_text_col.addWidget(self.lbl_theme_row_desc)
+        theme_row.addLayout(theme_text_col, 1)
+
+        self.theme_combo = self._ComboBox()
+        self.theme_combo.setMinimumWidth(140)
+        self.theme_combo.addItem(self.tr("Dark"), userData="dark")
+        self.theme_combo.addItem(self.tr("Light"), userData="light")
+        self._sync_theme_combo()
+        self.theme_combo.currentIndexChanged.connect(self.on_theme_combo_changed)
+        theme_row.addWidget(self.theme_combo)
+        appearance_layout.addLayout(theme_row)
+
+        # Language row
+        lang_row = QHBoxLayout()
+        lang_row.setSpacing(8)
+        lang_text_col = QVBoxLayout()
+        lang_text_col.setSpacing(2)
+        self.lbl_lang_row_title = self._StrongBodyLabel(self.tr("Language"))
+        self.lbl_lang_row_desc = self._CaptionLabel(
+            self.tr("Switch UI and preset display language (drop .ts/.qm into i18n/)")
+        )
+        self.lbl_lang_row_desc.setStyleSheet("color: #909090;")
+        lang_text_col.addWidget(self.lbl_lang_row_title)
+        lang_text_col.addWidget(self.lbl_lang_row_desc)
+        lang_row.addLayout(lang_text_col, 1)
+
+        self.language_combo = self._ComboBox()
+        self.language_combo.setMinimumWidth(160)
+        self._populate_language_combo(refresh=True)
+        self.language_combo.currentIndexChanged.connect(self.on_language_combo_changed)
+        lang_row.addWidget(self.language_combo)
+
+        self.btn_open_i18n_dir = self._ToolButton(self)
+        self.btn_open_i18n_dir.setIcon(FluentIcon.FOLDER)
+        self.btn_open_i18n_dir.setToolTip(self.tr("Open Languages Folder"))
+        self.btn_open_i18n_dir.clicked.connect(self.open_languages_dir)
+        lang_row.addWidget(self.btn_open_i18n_dir)
+
+        self.btn_refresh_langs = self._ToolButton(self)
+        self.btn_refresh_langs.setIcon(FluentIcon.SYNC)
+        self.btn_refresh_langs.setToolTip(self.tr("Refresh languages"))
+        self.btn_refresh_langs.clicked.connect(self.refresh_languages_action)
+        lang_row.addWidget(self.btn_refresh_langs)
+        appearance_layout.addLayout(lang_row)
+
+        layout.addWidget(appearance_card)
+
+        # 2. Runtime & Updates Card
+        runtime_card = self._CardWidget()
+        runtime_card_layout = QVBoxLayout(runtime_card)
+        runtime_card_layout.setContentsMargins(20, 18, 20, 18)
+        runtime_card_layout.setSpacing(14)
+
+        self.lbl_runtime_card_title = self._SubtitleLabel(self.tr("Runtime and Updates"))
+        runtime_card_layout.addWidget(self.lbl_runtime_card_title)
+
+        rt_row = QHBoxLayout()
+        rt_row.setSpacing(12)
+        rt_text_col = QVBoxLayout()
+        rt_text_col.setSpacing(2)
+        self.lbl_runtime_row_title = self._StrongBodyLabel(self.tr("Runtime Components"))
+        self.lbl_runtime_status_value = self._CaptionLabel("")
+        rt_text_col.addWidget(self.lbl_runtime_row_title)
+        rt_text_col.addWidget(self.lbl_runtime_status_value)
+        rt_row.addLayout(rt_text_col, 1)
+
+        self.btn_manage_runtime = self._PushButton(self.tr("Manage Runtime"), self)
+        self.btn_manage_runtime.clicked.connect(self.open_runtime_dialog)
+        rt_row.addWidget(self.btn_manage_runtime)
+        runtime_card_layout.addLayout(rt_row)
+        self._update_about_runtime_status()
+
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(12)
+        upd_text_col = QVBoxLayout()
+        upd_text_col.setSpacing(2)
+        self.lbl_update_row_title = self._StrongBodyLabel(self.tr("Application Updates"))
+        self.lbl_update_row_desc = self._CaptionLabel(
+            self.tr("Current version: v{version}").format(version=APP_VERSION)
+        )
+        self.lbl_update_row_desc.setStyleSheet("color: #909090;")
+        upd_text_col.addWidget(self.lbl_update_row_title)
+        upd_text_col.addWidget(self.lbl_update_row_desc)
+        upd_row.addLayout(upd_text_col, 1)
+
+        self.btn_check_update = self._PushButton(
+            FluentIcon.UPDATE, self.tr("Check for Updates"), self
+        )
+        self.btn_check_update.clicked.connect(self.check_for_updates_action)
+        upd_row.addWidget(self.btn_check_update)
+        runtime_card_layout.addLayout(upd_row)
+
+        layout.addWidget(runtime_card)
+
+        # 3. About SubEmbed Card (flush-left pixel-aligned metadata rows)
         info_card = self._CardWidget()
         info_layout = QVBoxLayout(info_card)
-        info_layout.setContentsMargins(20, 20, 20, 20)
+        info_layout.setContentsMargins(20, 18, 20, 18)
         info_layout.setSpacing(12)
-        
-        self.lbl_info_title = self._StrongBodyLabel(self.tr("About Software"))
-        self.lbl_info_title.setStyleSheet("font-size: 16px;")
+
+        about_header = QHBoxLayout()
+        about_header.setSpacing(14)
+        logo = self._Label()
+        icon_path = os.fspath(application_dir() / "assets" / "icon.png")
+        if os.path.exists(icon_path):
+            logo.setPixmap(QIcon(icon_path).pixmap(48, 48))
+        about_header.addWidget(logo)
+
+        title_v_layout = QVBoxLayout()
+        title_v_layout.setSpacing(2)
+        title_line = QHBoxLayout()
+        title_line.setSpacing(10)
+        app_name = self._SubtitleLabel("SubEmbed")
+        version_label = self._StrongBodyLabel(f"v{APP_VERSION}")
+        version_label.setStyleSheet("color: #0078D4;")
+        title_line.addWidget(app_name)
+        title_line.addWidget(version_label)
+        title_line.addStretch()
+        self.lbl_about_subtitle = self._CaptionLabel(
+            self.tr("Lightweight portable subtitle embedding tool")
+        )
+        self.lbl_about_subtitle.setStyleSheet("color: #909090;")
+        title_v_layout.addLayout(title_line)
+        title_v_layout.addWidget(self.lbl_about_subtitle)
+        about_header.addLayout(title_v_layout, 1)
+        info_layout.addLayout(about_header)
+
+        self.lbl_info_title = self._StrongBodyLabel(self.tr("About SubEmbed"))
         info_layout.addWidget(self.lbl_info_title)
-        
-        # Grid of key-values
-        grid = QGridLayout()
-        grid.setSpacing(10)
-        
+
+        def _make_meta_row(label_widget, value_widget):
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(12)
+            label_widget.setFixedWidth(96)
+            label_widget.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            value_widget.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            row.addWidget(label_widget)
+            row.addWidget(value_widget, 1)
+            return row
+
         self.lbl_author_label = self._Label(self.tr("Author:"))
-        grid.addWidget(self.lbl_author_label, 0, 0)
-        grid.addWidget(self._Label("Jeoitim Yip"), 0, 1)
-        
+        info_layout.addLayout(_make_meta_row(self.lbl_author_label, self._Label("Jeoitim Yip")))
+
         self.lbl_github_label = self._Label(self.tr("GitHub:"))
-        grid.addWidget(self.lbl_github_label, 1, 0)
-        github_link = self._HyperlinkButton("https://github.com/Jeoitim/fast-embed-sub", "https://github.com/Jeoitim/fast-embed-sub", self)
-        grid.addWidget(github_link, 1, 1)
-        
+        repo_url = "https://github.com/Jeoitim/sub-embed"
+        github_link = self._Label(
+            f'<a href="{repo_url}" style="color: #0078D4; text-decoration: none;">{repo_url}</a>'
+        )
+        github_link.setOpenExternalLinks(True)
+        github_link.setTextFormat(Qt.RichText)
+        github_link.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        info_layout.addLayout(_make_meta_row(self.lbl_github_label, github_link))
+
         self.lbl_license_label = self._Label(self.tr("License:"))
-        grid.addWidget(self.lbl_license_label, 2, 0)
-        grid.addWidget(self._Label("MIT License"), 2, 1)
-        
-        info_layout.addLayout(grid)
+        info_layout.addLayout(_make_meta_row(self.lbl_license_label, self._Label("MIT License")))
+
         layout.addWidget(info_card)
-        
-        # 3. Credits & Dependencies Card
+
+        # 4. Dependencies & Acknowledgements Card
         deps_card = self._CardWidget()
         deps_layout = QVBoxLayout(deps_card)
-        deps_layout.setContentsMargins(20, 20, 20, 20)
-        deps_layout.setSpacing(12)
-        
-        self.lbl_deps_title = self._StrongBodyLabel(self.tr("Dependencies and Acknowledgements"))
-        self.lbl_deps_title.setStyleSheet("font-size: 16px;")
+        deps_layout.setContentsMargins(20, 18, 20, 18)
+        deps_layout.setSpacing(10)
+
+        self.lbl_deps_title = self._SubtitleLabel(self.tr("Dependencies and Acknowledgements"))
         deps_layout.addWidget(self.lbl_deps_title)
-        
+
         pyside_layout = QHBoxLayout()
         self.lbl_pyside_desc = self._Label(self.tr("• <b>PySide6</b>: Official Python bindings for Qt 6"))
         pyside_layout.addWidget(self.lbl_pyside_desc)
@@ -801,7 +1375,7 @@ class MainUI(QMainWindow):
         )
         pyside_layout.addWidget(self.btn_pyside_link)
         deps_layout.addLayout(pyside_layout)
-        
+
         pysf_layout = QHBoxLayout()
         self.lbl_pysf_desc = self._Label(
             self.tr("• <b>PySide6-Fluent-Widgets</b>: Fluent Design widgets for PySide6")
@@ -813,7 +1387,7 @@ class MainUI(QMainWindow):
         )
         pysf_layout.addWidget(self.btn_pysf_link)
         deps_layout.addLayout(pysf_layout)
-        
+
         ffmpeg_layout = QHBoxLayout()
         self.lbl_ffmpeg_desc = self._Label(self.tr("• <b>FFmpeg</b>: Fast and powerful audio/video codecs"))
         ffmpeg_layout.addWidget(self.lbl_ffmpeg_desc)
@@ -821,7 +1395,7 @@ class MainUI(QMainWindow):
         self.btn_ffmpeg_link = self._HyperlinkButton("https://ffmpeg.org/", self.tr("Official Link"), self)
         ffmpeg_layout.addWidget(self.btn_ffmpeg_link)
         deps_layout.addLayout(ffmpeg_layout)
-        
+
         vs_layout = QHBoxLayout()
         self.lbl_vs_desc = self._Label(
             self.tr("• <b>VapourSynth</b>: Modern open-source video processing framework")
@@ -833,17 +1407,18 @@ class MainUI(QMainWindow):
         )
         vs_layout.addWidget(self.btn_vs_link)
         deps_layout.addLayout(vs_layout)
-        
-        self.lbl_special_thanks = self._Label(
+
+        self.lbl_special_thanks = self._CaptionLabel(
             self.tr("Special thanks to all open-source contributors supporting this project and its dependencies.")
         )
+        self.lbl_special_thanks.setStyleSheet("color: #909090;")
         deps_layout.addWidget(self.lbl_special_thanks)
-        
+
         layout.addWidget(deps_card)
         layout.addStretch()
-        
-        self.stacked_widget.addWidget(self.about_widget)
-        self.pages['about'] = self.about_widget
+
+        self.stacked_widget.addWidget(self.settings_scroll)
+        self.pages['settings'] = self.settings_scroll
 
     # ================= 辅助函数与事件 =================
 
@@ -857,42 +1432,173 @@ class MainUI(QMainWindow):
                 self.create_log_page()
             elif name == 'queue':
                 self.create_queue_page()
-            elif name == 'about':
-                self.create_about_page()
+            elif name == 'settings':
+                self.create_settings_page()
         widget = self.pages.get(name)
         if widget:
             self.stacked_widget.setCurrentWidget(widget)
 
     def load_presets(self):
         current_sel = self.preset_combo.currentData()
-        
+
         self.preset_combo.blockSignals(True)
         self.preset_combo.clear()
-        
+
         presets = self.engine.get_presets()
         self._presets = presets
         for name, data in presets.items():
-            # 优先从 YAML 的 locales 结构中获取本地化名称
+            # Resolve preset localization metadata (default language needs no locales block)
             metadata = data.get("metadata", {})
-            locales = metadata.get("locales", {}) if isinstance(metadata, dict) else {}
-            lang_data = locales.get(self.lang, {}) if isinstance(locales, dict) else {}
+            lang_data = resolve_preset_locale(metadata, self.lang)
             translated_name = lang_data.get("name", name) if isinstance(lang_data, dict) else name
+            if data.get("source") == "user":
+                user_tag = self.tr(" [User]")
+                translated_name = f"{translated_name}{user_tag}"
             self.preset_combo.addItem(translated_name, userData=name)
-            
+
         self.preset_combo.blockSignals(False)
-        
+
         if current_sel:
             index = self.preset_combo.findData(current_sel)
             if index != -1:
                 self.preset_combo.setCurrentIndex(index)
-            else:
+            elif presets:
                 self.preset_combo.setCurrentIndex(0)
         else:
-            index = self.preset_combo.findData("默认")
+            index = self.preset_combo.findData("Default")
+            if index == -1:
+                index = self.preset_combo.findData("默认")
             if index != -1:
                 self.preset_combo.setCurrentIndex(index)
             elif presets:
                 self.preset_combo.setCurrentIndex(0)
+        self.update_preset_desc()
+
+    def refresh_presets_action(self):
+        self.load_presets()
+        InfoBar.success(
+            title=self.tr("Information"),
+            content=self.tr("Presets reloaded ({count} found).").format(count=len(self._presets)),
+            parent=self,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=2000,
+        )
+
+    def open_user_presets_dir(self):
+        user_dir = self.engine.get_user_presets_dir()
+        QDesktopServices.openUrl(QUrl.fromLocalFile(user_dir))
+
+    def _refresh_runtime_status(self, prompt_if_missing: bool = False):
+        status = self.engine.refresh_runtime()
+        self._runtime_status = status
+        self._update_runtime_banner()
+        self._update_about_runtime_status()
+        if not status.ok and prompt_if_missing and not self._runtime_prompt_shown:
+            self._runtime_prompt_shown = True
+            self.open_runtime_dialog()
+        return status
+
+    def _update_runtime_banner(self):
+        if not hasattr(self, "runtime_banner"):
+            return
+        status = self._runtime_status
+        if status.ok:
+            self.runtime_banner.setVisible(False)
+            return
+        msg = self.tr(
+            "Missing required runtime binaries ({files}). Download the official bundle or place your own into components/."
+        ).format(files=", ".join(status.missing_files))
+        self.lbl_runtime_banner.setText(msg)
+        self.runtime_banner.setVisible(True)
+
+    def _update_about_runtime_status(self):
+        if not hasattr(self, "lbl_runtime_status_value"):
+            return
+        status = self._runtime_status
+        if status.reason == "ok":
+            self.lbl_runtime_status_value.setText(
+                self.tr("Official Bundle ({version})").format(
+                    version=status.installed_version or RECOMMENDED_RUNTIME_VERSION
+                )
+            )
+            self.lbl_runtime_status_value.setStyleSheet("color: #28a745; font-weight: bold;")
+        elif status.reason == "ok_custom":
+            self.lbl_runtime_status_value.setText(self.tr("Custom Runtime (Ready)"))
+            self.lbl_runtime_status_value.setStyleSheet("color: #28a745; font-weight: bold;")
+        elif status.reason == "ok_outdated_bundle":
+            self.lbl_runtime_status_value.setText(
+                self.tr("Official Bundle ({installed}, recommended {recommended})").format(
+                    installed=status.installed_version or "-",
+                    recommended=status.recommended_version,
+                )
+            )
+            self.lbl_runtime_status_value.setStyleSheet("color: #d97706; font-weight: bold;")
+        else:
+            self.lbl_runtime_status_value.setText(
+                self.tr("Missing ({files})").format(
+                    files=", ".join(status.missing_files)
+                )
+            )
+            self.lbl_runtime_status_value.setStyleSheet("color: #dc3545; font-weight: bold;")
+
+    def open_runtime_dialog(self):
+        status = self.engine.get_runtime_status()
+        self._runtime_status = status
+        dialog = RuntimeSetupDialog(self.engine.bundle_dir, status, self)
+        dialog.exec()
+        self._refresh_runtime_status(prompt_if_missing=False)
+        if dialog.deployed and self._runtime_status.ok:
+            self.load_presets()
+            InfoBar.success(
+                title=self.tr("Runtime Ready"),
+                content=self.tr("Runtime components ({version}) are verified and ready to use.").format(
+                    version=self._runtime_status.installed_version or RECOMMENDED_RUNTIME_VERSION
+                ),
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3000,
+            )
+
+    def check_for_updates_action(self):
+        if self._update_checker and self._update_checker.isRunning():
+            return
+        self.btn_check_update.setEnabled(False)
+        self.btn_check_update.setText(self.tr("Checking..."))
+        self._update_checker = CoreUpdateChecker(APP_VERSION, parent=self)
+        self._update_checker.update_found.connect(self._on_update_found)
+        self._update_checker.up_to_date.connect(self._on_update_up_to_date)
+        self._update_checker.failed.connect(self._on_update_failed)
+        self._update_checker.start()
+
+    def _restore_update_button(self):
+        if hasattr(self, "btn_check_update"):
+            self.btn_check_update.setEnabled(True)
+            self.btn_check_update.setText(self.tr("Check for Updates"))
+
+    def _on_update_found(self, update_info):
+        self._restore_update_button()
+        dialog = CoreUpdateDialog(update_info, self)
+        dialog.exec()
+
+    def _on_update_up_to_date(self, version: str):
+        self._restore_update_button()
+        InfoBar.success(
+            title=self.tr("Up to Date"),
+            content=self.tr("You are running the latest version (v{version}).").format(version=version),
+            parent=self,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=3000,
+        )
+
+    def _on_update_failed(self, error_msg: str):
+        self._restore_update_button()
+        InfoBar.error(
+            title=self.tr("Update Check Failed"),
+            content=error_msg,
+            parent=self,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=4000,
+        )
  
     def update_preset_desc(self):
         presets = self._presets or self.engine.get_presets()
@@ -908,16 +1614,29 @@ class MainUI(QMainWindow):
             
             # Runtime preset content stays self-contained because it cannot be extracted by lupdate.
             metadata = data.get("metadata", {})
-            locales = metadata.get("locales", {}) if isinstance(metadata, dict) else {}
-            lang_data = locales.get(self.lang, {}) if isinstance(locales, dict) else {}
+            lang_data = resolve_preset_locale(metadata, self.lang)
             translated_desc = lang_data.get("desc", None) if isinstance(lang_data, dict) else None
             
             if not translated_desc:
                 translated_desc = desc
-                    
-            self.preset_desc.setText(
-                self.tr("Preset description: {description}").format(description=translated_desc)
-            )
+
+            if not data.get("is_compatible", True):
+                reason = data.get("incompatibility_reason")
+                if reason == "schema_version":
+                    detail = self.tr("schema v{version}").format(version=data.get("schema_version", "?"))
+                else:
+                    detail = self.tr("Core v{version}+").format(version=data.get("min_core_version") or "?")
+                self.preset_desc.setText(
+                    self.tr("This preset requires updating SubEmbed before use ({detail}).").format(
+                        detail=detail
+                    )
+                )
+                self.preset_desc.setStyleSheet("color: #d97706; font-weight: 600;")
+            else:
+                self.preset_desc.setText(
+                    self.tr("Preset description: {description}").format(description=translated_desc)
+                )
+                self.preset_desc.setStyleSheet("")
             
             # 格式选择框状态与自定义格式显示
             format_match = re.search(r'\{format:([^}]+)\}', cmd_template) if cmd_template else None
@@ -1151,6 +1870,12 @@ class MainUI(QMainWindow):
             self.show_warning(self.tr("Warning"), self.tr("Please select a video file."))
             return
 
+        # 运行前自检 Runtime 底座
+        runtime_status = self._refresh_runtime_status(prompt_if_missing=False)
+        if not runtime_status.ok:
+            self.open_runtime_dialog()
+            return
+
         if not output_dir:
             output_dir = os.path.dirname(video)
             self.output_input.setText(output_dir)
@@ -1172,6 +1897,12 @@ class MainUI(QMainWindow):
         current_preset = self.preset_combo.currentData()
         presets = self._presets or self.engine.get_presets()
         if current_preset in presets:
+            if not presets[current_preset].get("is_compatible", True):
+                self.show_warning(
+                    self.tr("Warning"),
+                    self.tr("This preset requires updating SubEmbed before use."),
+                )
+                return
             try:
                 # 收集 VapourSynth 的动态参数值
                 param_values = self.vpy_param_widget.get_values() if hasattr(self, 'vpy_param_widget') else None
@@ -1272,8 +2003,7 @@ class MainUI(QMainWindow):
             self._presets = self.engine.get_presets()
             preset = self._presets.get(preset_name, {})
         metadata = preset.get("metadata", {}) if isinstance(preset, dict) else {}
-        locales = metadata.get("locales", {}) if isinstance(metadata, dict) else {}
-        language_data = locales.get(self.lang, {}) if isinstance(locales, dict) else {}
+        language_data = resolve_preset_locale(metadata, self.lang)
         return language_data.get("name", preset_name) if isinstance(language_data, dict) else preset_name
 
     def _render_log_event(self, event):

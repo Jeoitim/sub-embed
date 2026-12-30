@@ -8,8 +8,9 @@ from localization import TranslationManager
 
 def main():
     app = QApplication(sys.argv)
-    settings = QSettings("Jeoitim", "FastEmbedSub")
-    translation_manager = TranslationManager(app, settings.value("language", "zh"))
+    settings = QSettings("Jeoitim", "SubEmbed")
+    saved_language = settings.value("language", None)
+    translation_manager = TranslationManager(app, saved_language)
     
     # 1. 立即显示启动闪屏，提供即时视觉反馈
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -22,7 +23,7 @@ def main():
         splash = QSplashScreen(scaled_pixmap)
         splash.show()
         splash.showMessage(
-            QCoreApplication.translate("Startup", "Starting Fast Embed Sub..."),
+            QCoreApplication.translate("Startup", "Starting SubEmbed..."),
             Qt.AlignBottom | Qt.AlignCenter,
             QColor("#FFFFFF"),
         )

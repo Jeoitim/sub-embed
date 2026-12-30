@@ -1,8 +1,12 @@
 [English Document](document_en.md) | 简体中文
 
-# Fast Embed Sub - 预设文件编写指南
+# SubEmbed - 预设文件编写指南
 
-本工具采用纯数据驱动的预设系统。任何放置在 `presets/` 目录下的 `.txt` 文件都会被自动识别加载为压制选项。
+本工具采用纯数据驱动的双轨预设系统，所有预设均为 `.txt` 文件：
+
+* **`presets/builtin/`**：官方内置预设（随 Core 更新可安全覆盖，请勿直接修改）。
+* **`presets/user/`**：用户自建与社区分享预设（覆盖升级 Core 时**绝不覆盖**，同名时优先于 `builtin/`）。在软件主页点击“打开用户预设目录”即可直接拖入 `.txt` 文件，点击刷新按钮免重启生效。
+* **`presets/components/<预设名称>/`**：预设专属隔离滤镜目录（放置特定版本 DLL 或模型文件，避免污染全局 Runtime）。
 
 预设编写者可以根据需求编写 **传统 FFmpeg 命令行预设** 或全新的 **VapourSynth (Vpy) 高级后处理预设**。
 
@@ -61,6 +65,19 @@ $vpy-end
 ```
 
 ### 2.2 YAML 参数定义说明 (`$custom-start` 至 `$custom-end`)
+在 YAML 头部（传统预设与 Vpy 预设均支持）可以声明版本契约字段：
+* `schema_version`（可选，默认 `1`）：预设结构版本契约。当主程序读取到 `schema_version` 高于当前支持的 `SUPPORTED_SCHEMA_VERSION` 时，界面会优雅提示“该预设需要更新 SubEmbed 主程序后使用”，不会静默报错。
+* `min_core_version`（可选，如 `"1.0.1"`）：该预设要求的最低 Core 主程序版本号。若当前主程序版本低于该值，同样会在 UI 中给出升级提示并阻止入队。
+
+```yaml
+$custom-start
+schema_version: 1
+min_core_version: "1.0.1"
+parameters:
+  ...
+$custom-end
+```
+
 支持在 YAML 中声明多个参数，软件会在主界面中动态渲染为对应的控件。参数属性如下：
 * `id`：变量唯一标识符，对应 Vpy 脚本模板中的 `{id}`。
 * `name`：在 GUI 界面显示的控件标签名称。
@@ -80,23 +97,23 @@ $vpy-end
 * `order`：在分组卡片中的显示顺序。
 * `tooltip`：鼠标悬停在控件上时的气泡提示信息。
 
-### 2.2.1 预设本地化配置 (可选)
-如果需要预设在不同界面语言下显示对应的文本，可以在 YAML 中添加 `locales` 配置区块：
+### 2.2.1 预设本地化配置 (可选，推荐默认使用英文编写)
+**最佳实践**：SubEmbed 主程序与官方预设均以 **英语（`en`）** 作为默认语言。鼓励预设作者直接使用英文编写首行描述、参数 `name`、`group`、`tooltip` 与 `options`——**默认语言无需添加任何 `locales` 区块**。仅当需要提供中文或其他语言界面时，再在 YAML 中添加对应的 `locales` 区块：
 ```yaml
 locales:
-  en:
+  zh:
     name: "WebM"
-    desc: "Suitable for web embedding: VP9 encoding, outputs WebM format..."
+    desc: "适合网页嵌入：VP9 编码，输出 WebM 格式..."
     parameters:
       super_res:
-        name: "Upsampling Algorithm"
-        group: "Resize"
-        tooltip: "Interpolation algorithm used for upscaling"
+        name: "升采样算法"
+        group: "尺寸调整"
+        tooltip: "当画面放大时使用的插值算法"
         options:
-          "常规双立方 (Bicubic)": "Standard Bicubic (Bicubic)"
-          "ZNEDI3 (神经网络)": "ZNEDI3 (Neural Network)"
+          "Standard Bicubic (Bicubic)": "常规双立方 (Bicubic)"
+          "ZNEDI3 (Neural Network)": "ZNEDI3 (神经网络)"
 ```
-当用户在 GUI 中将语言切换为对应语言（如 `en`）时，预设名称、描述以及各个自定义参数的 `name`、`group`、`tooltip` 和 `options` 都会自动应用此处定义的翻译。
+主程序会根据当前语言环境按 **完整语言码（如 `zh_CN`）→ 基础语言码（如 `zh`）** 自动匹配 `locales`；未匹配时回退至默认语言文本。
 
 `options` 必须使用“原始值 → 显示文本”的映射。原始值仍会提交给模板，翻译只影响界面显示。例如用户看到 `ZNEDI3 (Neural Network)`，`{super_res}` 实际得到的仍是 `ZNEDI3 (神经网络)`。这样切换语言不会破坏模板中的既有判断逻辑。未翻译或遗漏的选项会安全回退到原始文本。也支持与原始选项等长的翻译列表，但推荐使用映射，以免调整选项顺序后错位。
 
@@ -233,9 +250,9 @@ if sub_path and not sub_path.endswith("empty.srt"):
 
     if "assrender" in engine_choice:
         try:
-            clip = core.assrender.Render(clip, file=sub_path)
+            clip = core.assrender.TextSub(clip, file=sub_path)
         except AttributeError:
-            clip = render_with_dll("assrender.dll", lambda: core.assrender.Render(clip, file=sub_path))
+            clip = render_with_dll("assrender.dll", lambda: core.assrender.TextSub(clip, file=sub_path))
     elif "vsfiltermod" in engine_choice:
         try:
             clip = core.vsfm.TextSubMod(clip, file=sub_path)

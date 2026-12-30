@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from PySide6.QtCore import QTimer, QProcess, QObject, Signal
 
-from preset_parser import PresetParser
+from preset_parser import PresetParser, SUPPORTED_SCHEMA_VERSION
+from runtime_manager import check_runtime, find_vspipe_path
 
 # 预编译正则表达式以提高解析性能
 DURATION_REGEX = re.compile(r'Duration: (\d+):(\d+):(\d+\.\d+)')
@@ -69,58 +70,101 @@ class TranscodeEngine(QObject):
             self.bundle_dir = os.path.dirname(os.path.abspath(__file__))
         
         self.ffmpeg_path = os.path.abspath(os.path.join(self.bundle_dir, ffmpeg_path))
-        if not os.path.exists(self.ffmpeg_path):
-            # 自动寻路环境变量中的 ffmpeg
-            sys_ffmpeg = shutil.which("ffmpeg")
-            if sys_ffmpeg:
-                self.ffmpeg_path = sys_ffmpeg
-            else:
-                # 延迟发出通知，等待界面连接好 log_message 信号
-                QTimer.singleShot(500, lambda: self._log_to_window("warn_no_ffmpeg", "red"))
-        
+        self.vspipe_path = find_vspipe_path(self.bundle_dir) or os.path.abspath(
+            os.path.join(self.bundle_dir, "components", "vapoursynth", "vspipe.exe")
+        )
+        if not os.path.isfile(self.ffmpeg_path):
+            # 延迟发出通知，等待界面连接好 log_message 信号
+            QTimer.singleShot(500, lambda: self._log_to_window("warn_no_ffmpeg", "red"))
+
         # 任务队列管理
         self.queue = []  # 存储 TranscodeTask 对象
         self.current_task = None
-        
+
         self.process = QProcess()
         self.process.started.connect(self.on_process_started)
         self.process.finished.connect(self.on_process_finished)
         self.process.readyReadStandardOutput.connect(self.on_ready_read_stdout)
         self.process.readyReadStandardError.connect(self.on_ready_read_stderr)
-        
-        # 自动配置便携式 VapourSynth 运行环境的 TOML 映射
+
+        # 确保三层预设目录存在
+        self._ensure_preset_dirs()
+
+        # 若便携版 VapourSynth 已部署，自动配置 TOML 映射
         self.configure_vapoursynth_toml()
-        
+
         # 预先生成基础 Vpy 模板到 assets/base.vpy
         self.get_base_vpy_template()
+
+    def get_runtime_status(self):
+        """校验 components/ 运行底座完整性与版本契约"""
+        return check_runtime(self.bundle_dir)
+
+    def refresh_runtime(self):
+        """在运行底座补全或升级后刷新路径并重新注册 VapourSynth TOML"""
+        self.ffmpeg_path = os.path.abspath(os.path.join(self.bundle_dir, "components", "ffmpeg.exe"))
+        self.vspipe_path = find_vspipe_path(self.bundle_dir) or os.path.abspath(
+            os.path.join(self.bundle_dir, "components", "vapoursynth", "vspipe.exe")
+        )
+        status = self.get_runtime_status()
+        if status.ok:
+            self.configure_vapoursynth_toml()
+            self._log_to_window("sys_runtime_ready", "green", version=status.installed_version or "custom")
+        return status
+
+    def _ensure_preset_dirs(self):
+        """确保 presets/builtin、presets/user、presets/components 目录存在"""
+        presets_dir = os.path.join(self.bundle_dir, "presets")
+        builtin_dir = os.path.join(presets_dir, "builtin")
+        user_dir = os.path.join(presets_dir, "user")
+        components_dir = os.path.join(presets_dir, "components")
+        for path in (builtin_dir, user_dir, components_dir):
+            os.makedirs(path, exist_ok=True)
+        return presets_dir, builtin_dir, user_dir
+
+    def get_user_presets_dir(self):
+        """返回用户预设目录 presets/user 的绝对路径"""
+        _, _, user_dir = self._ensure_preset_dirs()
+        return os.path.abspath(user_dir)
         
     def configure_vapoursynth_toml(self):
         """自动为便携版 VapourSynth 注册 Python 运行库路径到系统的 vapoursynth.toml"""
         try:
+            portable_vsscript = None
+            for rel_vsscript in (
+                os.path.join("components", "vapoursynth", "vsscript.dll"),
+                os.path.join("components", "vapoursynth", "Lib", "site-packages", "vapoursynth", "vsscript.dll"),
+            ):
+                candidate = os.path.abspath(os.path.join(self.bundle_dir, rel_vsscript))
+                if os.path.isfile(candidate):
+                    portable_vsscript = candidate
+                    break
+            if not portable_vsscript:
+                return
+
             appdata = os.environ.get("APPDATA")
             if not appdata:
                 return
-            
+
             toml_dir = os.path.join(appdata, "vapoursynth")
             toml_path = os.path.join(toml_dir, "vapoursynth.toml")
-            
+
             os.makedirs(toml_dir, exist_ok=True)
-            
+
             # 1. 如果 toml 文件不存在，运行一次 vapoursynth config 以生成默认配置
             if not os.path.exists(toml_path):
                 probe_process = QProcess()
                 venv_python = sys.executable
                 probe_process.start(venv_python, ["-m", "vapoursynth", "config"])
                 probe_process.waitForFinished(3000)
-                
+
             if not os.path.exists(toml_path):
                 return
-                
+
             # 2. 读取 toml 并解析/写入映射
             with open(toml_path, 'r', encoding='utf-8') as f:
                 content = f.read()
-                
-            portable_vsscript = os.path.abspath(os.path.join(self.bundle_dir, "components", "vapoursynth", "vsscript.dll"))
+
             portable_key = portable_vsscript.lower().replace("\\", "\\\\")
             
             # 如果已经有了这个 key，就不重复写入了
@@ -139,34 +183,41 @@ class TranscodeEngine(QObject):
             print(f"Failed to configure VapourSynth toml: {e}")
 
     def get_presets(self):
-        """获取预设列表"""
+        """双轨扫描 presets/builtin/ 与 presets/user/，同名时 user 优先"""
         presets = {}
-        presets_dir = os.path.join(self.bundle_dir, "presets")
-        if not os.path.exists(presets_dir):
-            os.makedirs(presets_dir, exist_ok=True)
-            
-        # 若预设文件夹为空，自动创建一个可用的默认预设文件
-        if not os.listdir(presets_dir) or len([f for f in os.listdir(presets_dir) if f.endswith('.txt')]) == 0:
-            default_preset_path = os.path.join(presets_dir, "默认.txt")
+        _, builtin_dir, user_dir = self._ensure_preset_dirs()
+
+        builtin_files = sorted(f for f in os.listdir(builtin_dir) if f.endswith('.txt'))
+        user_files = sorted(f for f in os.listdir(user_dir) if f.endswith('.txt'))
+
+        # 若 builtin 与 user 均为空，在 builtin 下自动创建英文兜底默认预设
+        if not builtin_files and not user_files:
+            default_preset_path = os.path.join(builtin_dir, "Default.txt")
             default_content = (
-                "# 默认压制 - H.264 + AAC\n"
+                "# Default Encoding - H.264 + AAC\n"
                 "components/ffmpeg.exe -y -i \"{input_v}\" -vf \"subtitles='{input_s}'\" "
                 "-c:v libx264 -preset medium -crf 23 -c:a aac -b:a 128k \"{output_dir}/{filename}.{format}\"\n"
             )
             try:
                 with open(default_preset_path, 'w', encoding='utf-8') as f:
                     f.write(default_content)
+                builtin_files = ["Default.txt"]
             except Exception as e:
                 print(f"Failed to write the default preset: {e}")
-        
-        for filename in os.listdir(presets_dir):
-            if filename.endswith('.txt'):
-                preset_path = os.path.join(presets_dir, filename)
+
+        for source, directory, filenames in (
+            ("builtin", builtin_dir, builtin_files),
+            ("user", user_dir, user_files),
+        ):
+            for filename in filenames:
+                preset_path = os.path.join(directory, filename)
                 try:
                     preset_data = PresetParser.parse_preset(preset_path)
+                    preset_data["source"] = source
+                    preset_data["file_path"] = os.path.abspath(preset_path)
                     presets[os.path.splitext(filename)[0]] = preset_data
                 except Exception as e:
-                    print(f"Failed to read preset: {e}")
+                    print(f"Failed to read preset ({source}/{filename}): {e}")
         return presets
 
     def get_video_duration(self, video_path):
@@ -302,11 +353,20 @@ class TranscodeEngine(QObject):
             "if {sharpen}:\n"
             "    sharpen_str = float({sharpen_strength})\n"
             "    clip = core.cas.CAS(clip, sharpness=sharpen_str)\n\n"
-            "# 7. 去色带 (Deband)\n"
+            "# 7. Deband (native VapourSynth first, AviSynth+ avscompat fallback)\n"
             "if {deband}:\n"
             "    deband_thr = int({deband_threshold})\n"
-            "    clip = core.neo_f3kdb.Deband(clip, range=16, y=deband_thr, cb=deband_thr, cr=deband_thr, grainy=0, grainc=0)\n\n"
-            "# 8. 字幕渲染 (如果选择了字幕)\n"
+            "    try:\n"
+            "        clip = core.neo_f3kdb.Deband(clip, range=16, y=deband_thr, cb=deband_thr, cr=deband_thr, grainy=0, grainc=0)\n"
+            "    except AttributeError:\n"
+            "        import os\n"
+            "        avs_f3kdb = os.path.join(r\"{components_dir}\", \"vapoursynth\", \"plugins\", \"avs\", \"neo-f3kdb.dll\")\n"
+            "        if os.path.exists(avs_f3kdb) and hasattr(core, \"avs\"):\n"
+            "            core.avs.LoadPlugin(path=avs_f3kdb)\n"
+            "            clip = core.avs.neo_f3kdb(clip, range=16, y=deband_thr, cb=deband_thr, cr=deband_thr, grainy=0, grainc=0)\n"
+            "        else:\n"
+            "            raise FileNotFoundError(f\"Deband failed: neo-f3kdb plugin missing ({avs_f3kdb}).\")\n\n"
+            "# 8. Subtitle rendering (native plugin first, AviSynth+ avscompat fallback)\n"
             "sub_path = \"{input_s}\"\n"
             "if sub_path and not sub_path.endswith(\"empty.srt\"):\n"
             "    sub_engine = {sub_engine}.lower() if {sub_engine} else \"subtext\"\n"
@@ -325,18 +385,31 @@ class TranscodeEngine(QObject):
             "            return call_func()\n"
             "        except Exception as e:\n"
             "            raise RuntimeError(f\"Subtitle rendering failed for '{sub_path}': {e}\")\n"
+            "    def load_avs_and_call(dll_filename, call_func):\n"
+            "        import os\n"
+            "        dll_path = os.path.join(r\"{components_dir}\", \"vapoursynth\", \"plugins\", \"avs\", dll_filename)\n"
+            "        if not os.path.exists(dll_path) or not hasattr(core, \"avs\"):\n"
+            "            raise FileNotFoundError(f\"Subtitle rendering failed: AviSynth+ plugin missing (dll_path={dll_path}).\")\n"
+            "        core.avs.LoadPlugin(path=dll_path)\n"
+            "        return call_func()\n"
             "    if \"assrender\" in sub_engine:\n"
             "        try:\n"
-            "            clip = core.assrender.Render(clip, file=sub_path)\n"
+            "            clip = core.assrender.TextSub(clip, file=sub_path)\n"
             "        except AttributeError:\n"
-            "            clip = load_dll_and_call(\"assrender.dll\", lambda: core.assrender.Render(clip, file=sub_path))\n"
+            "            try:\n"
+            "                clip = load_dll_and_call(\"assrender.dll\", lambda: core.assrender.TextSub(clip, file=sub_path))\n"
+            "            except Exception:\n"
+            "                clip = load_avs_and_call(\"assrender.dll\", lambda: core.avs.assrender(clip, sub_path))\n"
             "        except Exception as e:\n"
             "            raise RuntimeError(f\"Subtitle rendering failed for '{sub_path}': {e}\")\n"
             "    elif \"vsfiltermod\" in sub_engine:\n"
             "        try:\n"
             "            clip = core.vsfm.TextSubMod(clip, file=sub_path)\n"
             "        except AttributeError:\n"
-            "            clip = load_dll_and_call(\"VSFilterMod.dll\", lambda: core.vsfm.TextSubMod(clip, file=sub_path))\n"
+            "            try:\n"
+            "                clip = load_dll_and_call(\"VSFilterMod.dll\", lambda: core.vsfm.TextSubMod(clip, file=sub_path))\n"
+            "            except Exception:\n"
+            "                clip = load_avs_and_call(\"VSFilterMod.dll\", lambda: core.avs.TextSubMod(clip, sub_path))\n"
             "        except Exception as e:\n"
             "            raise RuntimeError(f\"Subtitle rendering failed for '{sub_path}': {e}\")\n"
             "    else:\n"
@@ -399,13 +472,34 @@ class TranscodeEngine(QObject):
 
     def add_to_queue(self, video, sub, output_dir, filename, format_val, preset_name, param_values=None):
         """构造任务并加入队列"""
+        runtime_status = self.get_runtime_status()
+        if not runtime_status.ok:
+            raise EngineError(
+                "runtime_not_ready",
+                missing=", ".join(runtime_status.missing_files) or "-",
+            )
+
+        self.ffmpeg_path = os.path.abspath(os.path.join(self.bundle_dir, "components", "ffmpeg.exe"))
+        self.vspipe_path = find_vspipe_path(self.bundle_dir) or os.path.abspath(
+            os.path.join(self.bundle_dir, "components", "vapoursynth", "vspipe.exe")
+        )
+
         if not sub:
             sub = os.path.join(self.bundle_dir, "assets", "empty.srt")
-            
+
         presets = self.get_presets()
         preset_data = presets.get(preset_name)
         if not preset_data:
             raise EngineError("preset_not_found", preset=preset_name)
+
+        if not preset_data.get("is_compatible", True):
+            raise EngineError(
+                "preset_requires_update",
+                preset=preset_name,
+                schema_version=preset_data.get("schema_version", 1),
+                supported_schema=SUPPORTED_SCHEMA_VERSION,
+                min_core_version=preset_data.get("min_core_version") or "-",
+            )
             
         # 准备目录占位符的真实路径
         preset_dir = os.path.abspath(os.path.join(self.bundle_dir, "presets"))
@@ -425,13 +519,13 @@ class TranscodeEngine(QObject):
                 scale = 1.0
             deband = param_values.get("deband", False)
             sharpen = param_values.get("sharpen", False)
-            denoise = param_values.get("denoise", "关闭")
-            
-            if flip_h or flip_v or scale != 1.0 or deband or sharpen or (denoise and denoise != "关闭"):
+            denoise = str(param_values.get("denoise", "Off") or "").strip()
+
+            if flip_h or flip_v or scale != 1.0 or deband or sharpen or (denoise and denoise.lower() != "off" and denoise != "关闭"):
                 has_vpy_adjustments = True
 
         is_actually_vpy = preset_data["is_vpy"] or has_vpy_adjustments
-        
+
         if is_actually_vpy:
             if preset_data["is_vpy"]:
                 vpy_template = preset_data["vpy_template"]
@@ -439,7 +533,7 @@ class TranscodeEngine(QObject):
             else:
                 vpy_template = self.get_base_vpy_template()
                 cmd_template = self.convert_to_vpy_cmd(preset_data["cmd_template"])
-                
+
             compiled_params = param_values if param_values else {}
             # 确保补齐基础参数的默认值
             if "flip_horizontal" not in compiled_params:
@@ -449,13 +543,13 @@ class TranscodeEngine(QObject):
             if "resize_scale" not in compiled_params:
                 compiled_params["resize_scale"] = "1.0"
             if "super_res" not in compiled_params:
-                compiled_params["super_res"] = "常规双立方 (Bicubic)"
+                compiled_params["super_res"] = "Standard Bicubic (Bicubic)"
             if "deband" not in compiled_params:
                 compiled_params["deband"] = False
             if "deband_threshold" not in compiled_params:
                 compiled_params["deband_threshold"] = 64
             if "denoise" not in compiled_params:
-                compiled_params["denoise"] = "关闭"
+                compiled_params["denoise"] = "Off"
             if "denoise_strength" not in compiled_params:
                 compiled_params["denoise_strength"] = "1.5"
             if "sharpen" not in compiled_params:
@@ -509,25 +603,8 @@ class TranscodeEngine(QObject):
             raise EngineError("unsupported_placeholder", placeholder=e.args[0]) from e
             
         final_cmd = final_cmd.replace('components/ffmpeg.exe', f'"{self.ffmpeg_path}"')
-        
-        vspipe_path = None
-        vspipe_checks = [
-            os.path.join(self.bundle_dir, "components", "vapoursynth", "vspipe.exe"),
-            os.path.join(self.bundle_dir, "components", "vspipe.exe")
-        ]
-        for p in vspipe_checks:
-            if os.path.exists(p):
-                vspipe_path = os.path.abspath(p)
-                break
-                
-        if not vspipe_path:
-            vspipe_sys = shutil.which("vspipe")
-            if vspipe_sys:
-                vspipe_path = vspipe_sys
-            else:
-                vspipe_path = "vspipe"
-                
-        final_cmd = final_cmd.replace('components/vspipe.exe', f'"{vspipe_path}"')
+        # 严格从 components/vapoursynth/ 读取 vspipe.exe
+        final_cmd = final_cmd.replace('components/vspipe.exe', f'"{self.vspipe_path}"')
         # VapourSynth R77 移除了 --y4m 参数，统一使用 -c y4m 替代以确保向后兼容性
         final_cmd = final_cmd.replace('--y4m', '-c y4m')
         
@@ -564,15 +641,19 @@ class TranscodeEngine(QObject):
                 env = QProcessEnvironment.systemEnvironment()
                 vs_portable_dir = os.path.abspath(os.path.join(self.bundle_dir, "components", "vapoursynth"))
                 if os.path.exists(vs_portable_dir):
+                    path_entries = [vs_portable_dir]
+                    vs_pkg_dir = os.path.join(vs_portable_dir, "Lib", "site-packages", "vapoursynth")
+                    if os.path.isdir(vs_pkg_dir):
+                        path_entries.append(vs_pkg_dir)
                     path_val = env.value("PATH")
-                    env.insert("PATH", vs_portable_dir + os.pathsep + path_val)
-                    
+                    env.insert("PATH", os.pathsep.join(path_entries) + os.pathsep + path_val)
+
                     pythonpath_val = env.value("PYTHONPATH")
                     if pythonpath_val:
                         env.insert("PYTHONPATH", vs_portable_dir + os.pathsep + pythonpath_val)
                     else:
                         env.insert("PYTHONPATH", vs_portable_dir)
-                    
+
                     self.process.setProcessEnvironment(env)
                     self._log_to_window("sys_vs_loaded", dir=vs_portable_dir)
                 

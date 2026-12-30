@@ -13,9 +13,10 @@ wheels/
 outputs/
 nuitka-crash-report.xml
 
-# Portable VapourSynth runtime dependencies
-components/vapoursynth/
-components/*.dist-info/
+# Portable Runtime & User Presets (decoupled from Core repository)
+components/
+presets/user/
+presets/components/
 
 # Generated assets
 assets/icon.ico

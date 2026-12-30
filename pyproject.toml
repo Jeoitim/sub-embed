@@ -1,7 +1,7 @@
 [project]
-name = "fast-embed-sub"
-version = "1.0.1"
-description = "Add your description here"
+name = "sub-embed"
+version = "1.1.0"
+description = "Lightweight portable video subtitle embedding and transcoding tool"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

@@ -36,16 +36,18 @@ jobs:
           python -m pip install -r requirements.txt pillow
 
       - name: Compile check
-        run: python -m compileall -q main.py gui.py engine.py localization.py preset_parser.py vpy_param_widget.py
+        run: python -m compileall -q main.py gui.py engine.py localization.py preset_parser.py vpy_param_widget.py runtime_manager.py
 
       - name: Import smoke test
-        run: python -c "import PySide6, qfluentwidgets, yaml, PIL; print('imports ok')"
+        run: python -c "import PySide6, qfluentwidgets, yaml, PIL, runtime_manager; print('imports ok')"
 
   package:
-    name: Package Windows Portable-Core
+    name: Package & Release Portable-Core
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: windows-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
@@ -64,48 +66,81 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pillow
 
-      # VapourSynth components are distributed separately; CI builds only Core.
-      - name: Build Portable-Core (skip installer)
+      - name: Build Portable-Core zip
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME.Substring(1)
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Version $version -SkipInstaller
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Version $version
           if ($LASTEXITCODE -ne 0) { throw "Core build failed with exit code $LASTEXITCODE" }
 
-      - name: Verify package
-        shell: pwsh
-        run: |
-          if (-not (Test-Path outputs\main.dist\FastEmbedSub.exe)) { throw 'FastEmbedSub.exe missing' }
-          Get-Item outputs\main.dist\FastEmbedSub.exe | Select-Object FullName,Length
-
-      - name: Create portable 7z archive
+      - name: Verify Portable-Core zip structure
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME.Substring(1)
-          $portableName = "FastEmbedSub_v${version}_Portable-Core"
-          $portableDir = Join-Path 'outputs' $portableName
-          $archiveName = "${portableName}.7z"
-          $archive = Join-Path 'outputs' $archiveName
-          if (Test-Path $portableDir) { Remove-Item $portableDir -Recurse -Force }
-          New-Item -ItemType Directory -Path $portableDir | Out-Null
-          Copy-Item -Path 'outputs\main.dist\*' -Destination $portableDir -Recurse -Force
-          $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
-          if (-not $sevenZip) { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
-          if (-not (Test-Path $sevenZip)) { throw '7-Zip executable missing' }
-          Push-Location outputs
-          try {
-            & $sevenZip a -t7z -mx=9 $archiveName $portableName
-            if ($LASTEXITCODE -ne 0) { throw "7-Zip failed with exit code $LASTEXITCODE" }
-          } finally {
-            Pop-Location
-          }
-          Remove-Item $portableDir -Recurse -Force
+          $archive = "outputs/SubEmbed_v${version}_Portable-Core.zip"
+          if (-not (Test-Path $archive)) { throw "Archive missing: $archive" }
+          python -c @"
+          import sys, zipfile
+          path = sys.argv[1]
+          with zipfile.ZipFile(path, 'r') as zf:
+              bad = zf.testzip()
+              if bad is not None:
+                  raise SystemExit(f'Corrupted entry in zip: {bad}')
+              names = zf.namelist()
+          assert 'SubEmbed/SubEmbed.exe' in names, 'Missing SubEmbed/SubEmbed.exe'
+          assert any(n.startswith('SubEmbed/assets/') for n in names), 'Missing SubEmbed/assets/'
+          assert any(n.startswith('SubEmbed/i18n/') for n in names), 'Missing SubEmbed/i18n/'
+          assert not any(n.startswith('SubEmbed/components/') for n in names), 'components/ must NOT be in Core zip'
+          assert not any(n.startswith('SubEmbed/presets/') for n in names), 'presets/ must NOT be in Core zip'
+          print(f'Verified {path}: {len(names)} entries')
+          "@ $archive
+          if ($LASTEXITCODE -ne 0) { throw "Zip verification failed" }
           Get-FileHash $archive -Algorithm SHA256
 
       - name: Upload Portable-Core artifact
         uses: actions/upload-artifact@v6
         with:
-          name: FastEmbedSub-windows-portable-core
+          name: SubEmbed-windows-portable-core
           path: |
-            outputs/FastEmbedSub_v*_Portable-Core.7z
+            outputs/SubEmbed_v*_Portable-Core.zip
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $archive = "outputs/SubEmbed_v${version}_Portable-Core.zip"
+          $notesFile = "outputs/release-notes.md"
+          $customNotes = ".github/release-notes/${tag}.md"
+
+          $footer = @"
+
+          ---
+
+          ### Runtime + Built-in Presets Download (BYOR)
+          This release contains only the lightweight portable **Core** GUI shell (``SubEmbed.exe``, ``assets/``, ``i18n/``).
+          - **First-time setup**: Launch ``SubEmbed.exe`` and click one-click download to install the official Runtime bundle (``components/`` + matching ``presets/builtin/``), or visit [RUNTIME.md](https://github.com/Jeoitim/sub-embed/blob/master/RUNTIME.md) to download manually / bring your own runtime inside ``SubEmbed/components/``.
+          - **Upgrading**: Download ``Portable-Core.zip`` and overwrite the files inside your existing ``SubEmbed/`` folder. Your ``components/`` runtime, ``presets/builtin/``, and ``presets/user/`` presets are completely preserved.
+          "@
+
+          if (Test-Path $customNotes) {
+            $body = (Get-Content $customNotes -Raw -Encoding utf8) + $footer
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path $notesFile), $body, (New-Object System.Text.UTF8Encoding($false)))
+            $useGenerated = $false
+          } else {
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path $notesFile), $footer.TrimStart(), (New-Object System.Text.UTF8Encoding($false)))
+            $useGenerated = $true
+          }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $archive --clobber
+          } elseif ($useGenerated) {
+            gh release create $tag $archive --title "SubEmbed $tag" --generate-notes --notes-file $notesFile
+          } else {
+            gh release create $tag $archive --title "SubEmbed $tag" --notes-file $notesFile
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release for $tag" }

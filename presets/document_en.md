@@ -1,8 +1,12 @@
 简体中文 | [English Document](document_en.md)
 
-# Fast Embed Sub - Preset Writing Guide
+# SubEmbed - Preset Writing Guide
 
-This software uses a data-driven preset system. Any `.txt` files placed in the `presets/` directory are automatically loaded as encoding preset templates.
+This software uses a data-driven, dual-track preset system where every preset is a `.txt` file:
+
+* **`presets/builtin/`**: Official built-in presets (safely overwritten on Core updates; do not edit directly).
+* **`presets/user/`**: User and community presets (**never overwritten** when updating Core; overrides `builtin/` on name conflicts). Click **Open User Presets** on the Home page to drop in `.txt` files and refresh without restarting.
+* **`presets/components/<PresetName>/`**: Isolated per-preset filter directory for custom DLLs or model weights.
 
 Preset authors can create **Classic FFmpeg command line presets** or advanced **VapourSynth (Vpy) post-processing presets**.
 
@@ -61,6 +65,19 @@ $vpy-end
 ```
 
 ### 2.2 YAML Parameter Configurations (`$custom-start` to `$custom-end`)
+Both Classic and Vpy presets may declare optional version-contract fields in the YAML header:
+* `schema_version` (optional, default `1`): Preset schema contract version. If a preset specifies a `schema_version` higher than the app's `SUPPORTED_SCHEMA_VERSION`, the UI gracefully prompts the user to update SubEmbed instead of failing silently.
+* `min_core_version` (optional, e.g. `"1.0.1"`): Minimum Core version required to run this preset.
+
+```yaml
+$custom-start
+schema_version: 1
+min_core_version: "1.0.1"
+parameters:
+  ...
+$custom-end
+```
+
 Parameters declared in this block are rendered dynamically in the UI. Supported fields:
 * `id`: Unique identifier, matching `{id}` in the Vpy template.
 * `name`: Label displayed in the GUI.
@@ -80,23 +97,23 @@ Parameters declared in this block are rendered dynamically in the UI. Supported 
 * `order`: Placement ordering within the group.
 * `tooltip`: Description displayed on mouse hover.
 
-### 2.2.1 Preset Localization (Optional)
-If a preset needs to display localized text for different GUI languages, you can define a `locales` block in the YAML metadata:
+### 2.2.1 Preset Localization (Optional — Write Default in English)
+**Best practice**: English (`en`) is the built-in default language for both SubEmbed and its official presets. Authors are encouraged to write the line-1 description, parameter `name`, `group`, `tooltip`, and `options` in English — **no `locales` block is needed for the default language**. Add a `locales` block only when providing additional languages (e.g., `zh`, `ja_JP`):
 ```yaml
 locales:
-  en:
+  zh:
     name: "WebM"
-    desc: "Suitable for web embedding: VP9 encoding, outputs WebM format..."
+    desc: "适合网页嵌入：VP9 编码，输出 WebM 格式..."
     parameters:
       super_res:
-        name: "Upsampling Algorithm"
-        group: "Resize"
-        tooltip: "Interpolation algorithm used for upscaling"
+        name: "升采样算法"
+        group: "尺寸调整"
+        tooltip: "当画面放大时使用的插值算法"
         options:
-          "常规双立方 (Bicubic)": "Standard Bicubic (Bicubic)"
-          "ZNEDI3 (神经网络)": "ZNEDI3 (Neural Network)"
+          "Standard Bicubic (Bicubic)": "常规双立方 (Bicubic)"
+          "ZNEDI3 (Neural Network)": "ZNEDI3 (神经网络)"
 ```
-When the user switches the GUI language, the preset's name, description, and parameter fields (`name`, `group`, `tooltip`, and `options`) automatically use the corresponding translation.
+The application resolves `locales` by checking the **exact locale code** (e.g., `zh_CN`) first, then the **base language code** (e.g., `zh`), falling back to the preset's default text when absent.
 
 Define `options` as an `original value → display label` mapping. The original value is still submitted to the template; localization only changes what the user sees. For example, the UI displays `ZNEDI3 (Neural Network)` while `{super_res}` still receives `ZNEDI3 (神经网络)`. This prevents language changes from breaking existing template comparisons. Missing option translations safely fall back to the original text. A translated list with the same length is also supported, but mappings are recommended because they remain correct when options are reordered.
 
@@ -230,9 +247,9 @@ if sub_path and not sub_path.endswith("empty.srt"):
 
     if "assrender" in engine_choice:
         try:
-            clip = core.assrender.Render(clip, file=sub_path)
+            clip = core.assrender.TextSub(clip, file=sub_path)
         except AttributeError:
-            clip = render_with_dll("assrender.dll", lambda: core.assrender.Render(clip, file=sub_path))
+            clip = render_with_dll("assrender.dll", lambda: core.assrender.TextSub(clip, file=sub_path))
     elif "vsfiltermod" in engine_choice:
         try:
             clip = core.vsfm.TextSubMod(clip, file=sub_path)

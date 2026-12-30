@@ -1,27 +1,27 @@
-# 基础 VapourSynth 脚本模板 - 支持去色带、锐化、降噪与升采样
+# Base VapourSynth script template - deband, sharpen, denoise, resize & subtitle rendering
+import os
 import sys
 import vapoursynth as vs
 core = vs.core
 
-# 1. 载入视频 (优先尝试 ffms2 或 lsmash)
+# 1. Load video (prefer ffms2, fall back to lsmash)
 try:
     clip = core.ffms2.Source(source="{input_v}")
 except AttributeError:
     try:
         clip = core.lsmas.LWLibavSource(source="{input_v}")
     except AttributeError:
-        # 万能回退
         clip = core.ffms2.Source(source="{input_v}")
 
-# 2. 水平翻转
+# 2. Horizontal flip
 if {flip_horizontal}:
     clip = core.std.FlipHorizontal(clip)
 
-# 3. 垂直翻转
+# 3. Vertical flip
 if {flip_vertical}:
     clip = core.std.FlipVertical(clip)
 
-# 4. 降噪 (Denoise)
+# 4. Denoise
 denoise_opt = {denoise}
 denoise_str = float({denoise_strength})
 if "mvtools" in str(denoise_opt).lower():
@@ -39,7 +39,7 @@ elif "bm3d" in str(denoise_opt).lower():
     except Exception:
         pass
 
-# 5. 尺寸缩放与升采样 (Resize & Upsampling)
+# 5. Resize & Upsampling
 scale = float({resize_scale})
 super_res = {super_res}
 if scale != 1.0:
@@ -47,16 +47,13 @@ if scale != 1.0:
     new_h = int(clip.height * scale)
     new_w = (new_w // 2) * 2
     new_h = (new_h // 2) * 2
-    
+
     if scale > 1.0 and "znedi3" in str(super_res).lower():
         try:
-            # 2倍神经网络放大
             clip = core.znedi3.nnedi3(clip, field=0, dh=True)
             clip = core.std.Transpose(clip)
             clip = core.znedi3.nnedi3(clip, field=0, dh=True)
             clip = core.std.Transpose(clip)
-            
-            # 如果缩放比例不刚好是 2.0，再微调缩放到目标尺寸
             if scale != 2.0:
                 clip = core.resize.Bicubic(clip, width=new_w, height=new_h)
         except Exception:
@@ -64,56 +61,75 @@ if scale != 1.0:
     else:
         clip = core.resize.Bicubic(clip, width=new_w, height=new_h)
 
-# 6. 锐化 (Sharpen)
+# 6. Sharpen
 if {sharpen}:
     sharpen_str = float({sharpen_strength})
     clip = core.cas.CAS(clip, sharpness=sharpen_str)
 
-# 7. 去色带 (Deband)
+# 7. Deband (native VapourSynth API first, AviSynth+ avscompat fallback)
 if {deband}:
     deband_thr = int({deband_threshold})
-    clip = core.neo_f3kdb.Deband(clip, range=16, y=deband_thr, cb=deband_thr, cr=deband_thr, grainy=0, grainc=0)
+    try:
+        clip = core.neo_f3kdb.Deband(clip, range=16, y=deband_thr, cb=deband_thr, cr=deband_thr, grainy=0, grainc=0)
+    except AttributeError:
+        avs_f3kdb = os.path.join(r"{components_dir}", "vapoursynth", "plugins", "avs", "neo-f3kdb.dll")
+        if os.path.exists(avs_f3kdb) and hasattr(core, "avs"):
+            core.avs.LoadPlugin(path=avs_f3kdb)
+            clip = core.avs.neo_f3kdb(clip, range=16, y=deband_thr, cb=deband_thr, cr=deband_thr, grainy=0, grainc=0)
+        else:
+            raise FileNotFoundError(f"Deband failed: neo-f3kdb plugin missing ({avs_f3kdb}).")
 
-# 8. 字幕渲染 (如果选择了字幕)
+# 8. Subtitle rendering (native VapourSynth plugin first, AviSynth+ avscompat fallback)
 sub_path = "{input_s}"
 if sub_path and not sub_path.endswith("empty.srt"):
     sub_engine = {sub_engine}.lower() if {sub_engine} else "subtext"
     def load_dll_and_call(dll_filename, call_func):
-        import os
         dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", "vsrepo", dll_filename)
         if not os.path.exists(dll_path):
             dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", dll_filename)
         if not os.path.exists(dll_path):
-            raise FileNotFoundError(f"字幕渲染失败：缺少必要的字幕插件 (dll_path={dll_path})。请检查 components 目录是否完整。")
+            raise FileNotFoundError(f"Subtitle rendering failed: required plugin missing (dll_path={dll_path}). Check the components directory.")
         try:
             core.std.LoadPlugin(path=dll_path)
         except Exception as e:
-            raise RuntimeError(f"字幕渲染失败：加载字幕插件失败 ({dll_filename})，错误信息: {e}")
+            raise RuntimeError(f"Subtitle rendering failed: could not load plugin ({dll_filename}): {e}")
         try:
             return call_func()
         except Exception as e:
-            raise RuntimeError(f"字幕渲染失败：渲染字幕文件 '{sub_path}' 出错: {e}")
+            raise RuntimeError(f"Subtitle rendering failed for '{sub_path}': {e}")
+    def load_avs_and_call(dll_filename, call_func):
+        dll_path = os.path.join(r"{components_dir}", "vapoursynth", "plugins", "avs", dll_filename)
+        if not os.path.exists(dll_path) or not hasattr(core, "avs"):
+            raise FileNotFoundError(f"Subtitle rendering failed: AviSynth+ plugin missing (dll_path={dll_path}).")
+        core.avs.LoadPlugin(path=dll_path)
+        return call_func()
     if "assrender" in sub_engine:
         try:
-            clip = core.assrender.Render(clip, file=sub_path)
+            clip = core.assrender.TextSub(clip, file=sub_path)
         except AttributeError:
-            clip = load_dll_and_call("assrender.dll", lambda: core.assrender.Render(clip, file=sub_path))
+            try:
+                clip = load_dll_and_call("assrender.dll", lambda: core.assrender.TextSub(clip, file=sub_path))
+            except Exception:
+                clip = load_avs_and_call("assrender.dll", lambda: core.avs.assrender(clip, sub_path))
         except Exception as e:
-            raise RuntimeError(f"字幕渲染失败：渲染字幕文件 '{sub_path}' 出错: {e}")
+            raise RuntimeError(f"Subtitle rendering failed for '{sub_path}': {e}")
     elif "vsfiltermod" in sub_engine:
         try:
             clip = core.vsfm.TextSubMod(clip, file=sub_path)
         except AttributeError:
-            clip = load_dll_and_call("VSFilterMod.dll", lambda: core.vsfm.TextSubMod(clip, file=sub_path))
+            try:
+                clip = load_dll_and_call("VSFilterMod.dll", lambda: core.vsfm.TextSubMod(clip, file=sub_path))
+            except Exception:
+                clip = load_avs_and_call("VSFilterMod.dll", lambda: core.avs.TextSubMod(clip, sub_path))
         except Exception as e:
-            raise RuntimeError(f"字幕渲染失败：渲染字幕文件 '{sub_path}' 出错: {e}")
+            raise RuntimeError(f"Subtitle rendering failed for '{sub_path}': {e}")
     else:
         try:
             clip = core.sub.TextFile(clip, file=sub_path)
         except AttributeError:
             clip = load_dll_and_call("subtext.dll", lambda: core.sub.TextFile(clip, file=sub_path))
         except Exception as e:
-            raise RuntimeError(f"字幕渲染失败：渲染字幕文件 '{sub_path}' 出错: {e}")
+            raise RuntimeError(f"Subtitle rendering failed for '{sub_path}': {e}")
 
-# 9. 输出
+# 9. Output
 clip.set_output()
