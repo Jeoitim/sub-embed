@@ -127,8 +127,7 @@ jobs:
           "@
 
           if (Test-Path $customNotes) {
-            $body = (Get-Content $customNotes -Raw -Encoding utf8) + $footer
-            [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path $notesFile), $body, (New-Object System.Text.UTF8Encoding($false)))
+            Copy-Item $customNotes $notesFile -Force
             $useGenerated = $false
           } else {
             [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path $notesFile), $footer.TrimStart(), (New-Object System.Text.UTF8Encoding($false)))
