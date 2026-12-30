@@ -4,7 +4,7 @@ English | [简体中文](README_ZH.md)
   <img src="assets/icon.png" alt="SubEmbed app icon" width="96">
 </p>
 
-# SubEmbed
+<h1 align="center">SubEmbed</h1>
 
 **SubEmbed** is a **pure portable** video subtitle embedding and transcoding tool built on **PySide6** and **FFmpeg** with a Fluent-style interface. Drag in a video, pick subtitles and a preset, and encode with zero installer or registry footprint.
 
